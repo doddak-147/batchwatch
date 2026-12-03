@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Contestly 테스트 수집 작업의 장애를 감지하고 재실행과 복구 결과를 확인합니다.">
+  <meta name="theme-color" content="#12231f">
+  <title>BatchWatch | 작업 운영 대시보드</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">본문으로 건너뛰기</a>
+  <div class="layout">
+    <aside class="sidebar" aria-label="대시보드 탐색">
+      <a class="brand" href="#overview" aria-label="BatchWatch 운영 현황">
+        <span aria-hidden="true" class="brand-icon"><i></i><i></i><i></i><i></i></span>
+        <span>BatchWatch</span>
+      </a>
+      <p class="side-label">작업 운영</p>
+      <nav class="navigation" aria-label="주 메뉴">
+        <a href="#overview" class="nav-link is-active" aria-current="location"><span aria-hidden="true" class="nav-icon overview-icon"></span>운영 현황</a>
+        <a href="#incidents" class="nav-link"><span aria-hidden="true" class="nav-icon incident-icon"></span>장애 기록<span class="nav-count" id="nav-count" hidden></span></a>
+        <a href="#history" class="nav-link"><span aria-hidden="true" class="nav-icon history-icon"></span>실행 이력</a>
+      </nav>
+      <div class="sidebar-footer">
+        <span class="side-label">모니터링 대상</span>
+        <p>Contestly 수집 작업</p>
+        <span class="source-label">위비티 목록 · 테스트 데이터</span>
+      </div>
+    </aside>
+    <main id="main">
+      <div class="topbar">
+        <span class="topbar-label">Contestly 테스트 수집</span>
+        <span class="environment"><i aria-hidden="true"></i>테스트 환경</span>
+      </div>
+      <div class="content">
+        <section id="overview" aria-labelledby="page-title">
+          <header class="page-heading">
+            <div>
+              <h1 id="page-title">작업 운영 현황</h1>
+              <p>수집 작업의 장애를 감지하고 재실행 결과를 검증합니다.</p>
+            </div>
+            <button type="button" class="button secondary refresh" id="refresh"><span aria-hidden="true">↻</span> 새로고침</button>
+          </header>
+
+          <div class="metrics" aria-label="작업 상태 요약">
+            <article class="metric">
+              <p>열린 장애</p><p class="metric-value" id="open-total">–</p><p class="metric-sub" id="open-note">상태 확인 중</p>
+            </article>
+            <article class="metric">
+              <p>정상 스냅샷</p><p class="metric-value" id="snapshot-total">–</p><p class="metric-sub" id="snapshot-time">마지막 검증 시각</p>
+            </article>
+            <article class="metric">
+              <p>최근 실행</p><p class="metric-value metric-word" id="last-status">–</p><p class="metric-sub" id="last-time">실행 상태</p>
+            </article>
+            <article class="metric">
+              <p>다음 예정</p><p class="metric-value" id="next-time">–</p><p class="metric-sub" id="next-day">15분 간격 · KST</p>
+            </article>
+          </div>
+
+          <div class="two-columns">
+            <section class="card simulation-card" aria-labelledby="simulation-title">
+              <div class="card-heading">
+                <div>
+                  <h2 id="simulation-title">장애 시뮬레이션</h2>
+                  <p>테스트 입력으로 감지와 복구를 검증합니다.</p>
+                </div>
+              </div>
+              <form id="scenario-form">
+                <fieldset>
+                  <legend class="screen-reader-only">재현할 장애 선택</legend>
+                  <div class="scenarios">
+                    <label><input type="radio" name="mode" value="layout" checked><span>목록 구조 변경</span></label>
+                    <label><input type="radio" name="mode" value="error"><span>응답 오류</span></label>
+                    <label><input type="radio" name="mode" value="missing"><span>시작 신호 누락</span></label>
+                    <label><input type="radio" name="mode" value="duplicate"><span>중복 수집</span></label>
+                  </div>
+                </fieldset>
+                <p id="scenario-description" class="scenario-description" aria-live="polite">테스트 HTML의 목록 구조를 바꿔 수집 결과가 0건인 상황을 재현합니다.</p>
+                <div class="action-row">
+                  <button id="scenario-submit" class="button primary" type="submit" disabled>시나리오 실행</button>
+                  <button id="healthy-run" class="button quiet" type="button" disabled>정상 입력 실행</button>
+                </div>
+              </form>
+              <div class="input-row">
+                <div><span>현재 테스트 입력</span><strong id="active-input">확인 중</strong></div>
+                <button type="button" id="restore-input" class="button secondary compact" disabled>원본 복원</button>
+              </div>
+            </section>
+
+            <section class="card snapshot-card" aria-labelledby="snapshot-title">
+              <div class="card-heading">
+                <div>
+                  <h2 id="snapshot-title">마지막 정상 데이터</h2>
+                  <p id="snapshot-copy">수집 건수와 중복 검증을 통과한 결과입니다.</p>
+                </div>
+                <span class="status-pill good" id="snapshot-state" hidden><i></i>검증 완료</span>
+              </div>
+              <div class="snapshot-sample" id="snapshot-list" aria-live="off"></div>
+              <div class="snapshot-foot" id="snapshot-foot">정상 결과를 불러오는 중입니다.</div>
+            </section>
+          </div>
+        </section>
+
+        <section class="card records-card" id="incidents" aria-labelledby="incidents-title">
+          <div class="card-heading records-heading">
+            <div>
+              <h2 id="incidents-title">장애 기록</h2>
+              <p>복구가 검증되면 상태가 해결로 바뀝니다.</p>
+            </div>
+            <label class="record-filter">
+              <span class="screen-reader-only">장애 상태 필터</span>
+              <select id="incident-filter"><option value="all">전체 상태</option><option value="open">미해결</option><option value="resolved">해결</option></select>
+            </label>
+          </div>
+          <div id="incident-list"><div class="empty">장애 기록을 불러오는 중입니다.</div></div>
+        </section>
+
+        <section class="card records-card" id="history" aria-labelledby="history-title">
+          <div class="card-heading records-heading">
+            <div>
+              <h2 id="history-title">실행 이력</h2>
+              <p>최근 실행의 수집 건수, 중복 검사, 단계별 로그를 확인하세요.</p>
+            </div>
+          </div>
+          <div id="run-list"><div class="empty">실행 이력을 불러오는 중입니다.</div></div>
+        </section>
+        <footer class="footer"><span>BatchWatch</span><a href="/api/health">API 상태 확인</a></footer>
+      </div>
+    </main>
+  </div>
+  <dialog id="run-dialog" aria-labelledby="dialog-title">
+    <div class="dialog-heading">
+      <div><h2 id="dialog-title">실행 상세</h2><p id="dialog-summary"></p></div>
+      <form method="dialog"><button class="button secondary compact">닫기</button></form>
+    </div>
+    <div id="dialog-body"></div>
+  </dialog>
+  <div class="notice" id="notice" role="status" hidden></div>
+</body>
+</html>
