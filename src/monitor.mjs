@@ -51,13 +51,13 @@ export function createMonitor(db, sources, now = Date.now, scope = operationsSco
     await db.batch(changes);
   }
 
-  async function execute({ mode, trigger, id = crypto.randomUUID(), slotId = null, incidentId = null, parentId = null }) {
+  async function execute({ mode, trigger, id = crypto.randomUUID(), slotId = null, incidentId = null, parentId = null, monitorTrigger = null }) {
     const start = await query(
-      "INSERT OR IGNORE INTO runs (id, slot_id, incident_id, parent_run_id, trigger, input_mode, status, started_at, scope) " +
-      "SELECT ?, ?, ?, ?, ?, ?, 'running', ?, ? " +
+      "INSERT OR IGNORE INTO runs (id, slot_id, incident_id, parent_run_id, trigger, input_mode, status, started_at, scope, monitor_trigger) " +
+      "SELECT ?, ?, ?, ?, ?, ?, 'running', ?, ?, ? " +
       "WHERE (? IS NULL OR NOT EXISTS (SELECT 1 FROM incidents WHERE slot_id=?)) " +
       "AND (? IS NULL OR EXISTS (SELECT 1 FROM incidents WHERE id=? AND scope=? AND state='open'))",
-      id, slotId, incidentId, parentId, trigger, mode, now(), scope, slotId, slotId, incidentId, incidentId, scope,
+      id, slotId, incidentId, parentId, trigger, mode, now(), scope, monitorTrigger, slotId, slotId, incidentId, incidentId, scope,
     ).run();
     if (!start.meta.changes) return null;
 
@@ -97,7 +97,7 @@ export function createMonitor(db, sources, now = Date.now, scope = operationsSco
     }
   }
 
-  async function workScheduledSlots(at) {
+  async function workScheduledSlots(at, monitorTrigger) {
     const { input_mode, next_due_at } = await query(
       'SELECT input_mode, next_due_at FROM monitor_settings WHERE scope=?', scope,
     ).first();
@@ -115,6 +115,7 @@ export function createMonitor(db, sources, now = Date.now, scope = operationsSco
       ]);
     }
 
+    if (!['schedule', 'local'].includes(monitorTrigger)) return;
     const due = await query(
       "SELECT id FROM schedule_slots WHERE scope=? AND kind='timer' AND scheduled_at<=? AND deadline_at>? " +
       "AND NOT EXISTS (SELECT 1 FROM runs WHERE slot_id=schedule_slots.id) " +
@@ -122,14 +123,14 @@ export function createMonitor(db, sources, now = Date.now, scope = operationsSco
       "ORDER BY scheduled_at LIMIT 4", scope, at, at,
     ).all();
     for (const slot of due.results) {
-      await execute({ mode: input_mode, trigger: 'scheduled', slotId: slot.id });
+      await execute({ mode: input_mode, trigger: 'scheduled', slotId: slot.id, monitorTrigger });
     }
   }
 
-  async function maintain() {
+  async function maintain(monitorTrigger = 'local') {
     await ensureStarted();
     const at = now();
-    if (operational) await workScheduledSlots(at);
+    if (operational) await workScheduledSlots(at, monitorTrigger);
 
     await query(
       "INSERT OR IGNORE INTO incidents (id, slot_id, kind, state, opened_at, detected_after_ms, scope) " +

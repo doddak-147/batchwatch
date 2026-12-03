@@ -22,6 +22,7 @@
         <a href="#overview" class="nav-link is-active" aria-current="location"><span aria-hidden="true" class="nav-icon overview-icon"></span>운영 현황</a>
         <a href="#incidents" class="nav-link"><span aria-hidden="true" class="nav-icon incident-icon"></span>장애 기록<span class="nav-count" id="nav-count" hidden></span></a>
         <a href="#staging" class="nav-link"><span aria-hidden="true" class="nav-icon overview-icon"></span>연동 수집</a>
+        <a href="#report" class="nav-link"><span aria-hidden="true" class="nav-icon overview-icon"></span>7일 리포트</a>
         <a href="#alerts" class="nav-link"><span aria-hidden="true" class="nav-icon incident-icon"></span>알림</a>
         <a href="#history" class="nav-link"><span aria-hidden="true" class="nav-icon history-icon"></span>실행 이력</a>
       </nav>
@@ -65,7 +66,7 @@
             <strong>백그라운드 예약 감시</strong>
             <span id="heartbeat-state" class="status-pill neutral">확인 중</span>
             <span id="operations-check">점검 기록 확인 중</span>
-            <span id="operations-runs"></span>
+            <span id="operations-origins" class="operations-origins"></span>
           </section>
           <div class="two-columns">
             <section class="card simulation-card" aria-labelledby="simulation-title">
@@ -127,11 +128,21 @@
 
         <section class="card records-card" id="staging" aria-labelledby="staging-title">
           <div class="card-heading records-heading">
-            <div><h2 id="staging-title">Contestly 연동 수집</h2><p>공용 테스트 워크플로에 연결한 실행 기록입니다.</p></div>
-            <a class="button secondary compact action-link" href="https://github.com/doddak-147/contest-project/actions/workflows/batchwatch-staging.yml" target="_blank" rel="noopener noreferrer">GitHub 실행 목록</a>
+            <div><h2 id="staging-title">연동 작업</h2><p>Contestly 테스트 수집과 SQLite 백업 복원 검증을 확인하세요.</p></div>
+            <label class="record-filter"><span class="screen-reader-only">연동 작업 필터</span>
+              <select id="staging-filter"><option value="all">전체 작업</option><option value="contestly">Contestly</option><option value="backup">SQLite 복원</option></select>
+            </label>
           </div>
-          <p id="staging-summary" class="staging-summary">테스트 수집 결과를 확인 중입니다.</p>
+          <div class="staging-summaries" id="staging-summary">연동 작업 결과를 확인 중입니다.</div>
           <div id="staging-list"></div>
+        </section>
+
+        <section class="card records-card" id="report" aria-labelledby="report-title">
+          <div class="card-heading records-heading">
+            <div><h2 id="report-title">최근 7일 운영 리포트</h2><p id="report-period">예정된 작업 중 판정을 마친 실행을 집계합니다.</p></div>
+          </div>
+          <div id="report-list"><p class="empty">예약 실적을 불러오는 중입니다.</p></div>
+          <p class="report-foot">정시 성공률은 정시 완료 건수를 판정한 예약 건수로 나눈 값입니다. 복구 시간은 예약 장애의 중앙값입니다.</p>
         </section>
 
         <section class="card records-card" id="alerts" aria-labelledby="alerts-title">

@@ -1,14 +1,15 @@
 import { UserError } from './monitor.mjs';
-import { stagingRepository } from './staging.mjs';
+import { stagingJobs } from './job-policies.mjs';
 
 export function recentAlerts(demoIncidents, stagingIncidents) {
   const alerts = [];
   for (const [source, incidents] of [['demo', demoIncidents], ['staging', stagingIncidents]]) {
     for (const incident of incidents) {
       const kind = incident.kind ?? incident.failure_kind;
-      alerts.push({ id: incident.id + ':opened', incident_id: incident.id, source, kind, state: 'opened', at: incident.opened_at });
+      const job = incident.job ?? null;
+      alerts.push({ id: incident.id + ':opened', incident_id: incident.id, source, job, kind, state: 'opened', at: incident.opened_at });
       if (incident.resolved_at != null) {
-        alerts.push({ id: incident.id + ':resolved', incident_id: incident.id, source, kind, state: 'resolved', at: incident.resolved_at });
+        alerts.push({ id: incident.id + ':resolved', incident_id: incident.id, source, job, kind, state: 'resolved', at: incident.resolved_at });
       }
     }
   }
@@ -31,19 +32,20 @@ export async function incidentTimeline(db, scope, id) {
 
 export async function stagingTimeline(db, id) {
   const incident = await db.prepare(
-    'SELECT i.failure_kind AS kind, i.opened_at, i.resolved_at, i.expected_at, root.started_at AS first_started_at ' +
+    'SELECT i.job, i.failure_kind AS kind, i.opened_at, i.resolved_at, i.expected_at, root.started_at AS first_started_at ' +
     'FROM staging_incidents i JOIN staging_runs root ON root.id=i.root_run_id WHERE i.id=?',
   ).bind(id).first();
   if (!incident) throw new UserError(404, '테스트 수집 장애를 찾을 수 없습니다.');
   const { results } = await db.prepare(
-    'SELECT r.run_id, r.attempt, r.status, r.started_at, r.finished_at, r.unique_count, r.duplicate_count ' +
+    'SELECT r.run_id, r.attempt, r.status, r.started_at, r.finished_at, r.unique_count, r.duplicate_count, r.evidence_json ' +
     'FROM staging_incident_attempts a JOIN staging_runs r ON r.id=a.run_id WHERE a.incident_id=? ' +
     'ORDER BY r.started_at DESC, r.rowid DESC LIMIT 30',
   ).bind(id).all();
   return {
     ...incident,
-    attempts: results.map((run) => ({
-      ...run, source_url: 'https://github.com/' + stagingRepository + '/actions/runs/' + run.run_id + '/attempts/' + run.attempt,
+    attempts: results.map(({ evidence_json, ...run }) => ({
+      ...run, evidence: evidence_json ? JSON.parse(evidence_json) : null,
+      source_url: 'https://github.com/' + stagingJobs[incident.job].repository + '/actions/runs/' + run.run_id + '/attempts/' + run.attempt,
     })),
   };
 }

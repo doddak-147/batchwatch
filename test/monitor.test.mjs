@@ -9,6 +9,7 @@ import { verifyScheduler } from '../src/scheduler-auth.mjs';
 import { purgeExpiredSessions } from '../src/sessions.mjs';
 import { closeInterruptedStaging, recordStaging, stagingStatus } from '../src/staging.mjs';
 import { recentAlerts, stagingTimeline } from '../src/incident-feed.mjs';
+import { readSevenDayReport, summarizeSchedule } from '../src/operating-report.mjs';
 import { createMonitor, demoGraceMs, runTimeoutMs, scheduleGraceMs, scheduleIntervalMs } from '../src/monitor.mjs';
 
 const read = (name) => readFile(new URL('../' + name, import.meta.url), 'utf8');
@@ -196,11 +197,14 @@ test('serves the built dashboard and rejects invalid or cross-origin requests', 
   assert.match(await (await request('/app.js')).text(), /scenario-form/);
   assert.equal((await request('/api/health')).status, 200);
   assert.equal((await request('/api/monitor/health')).status, 503);
-  await db.prepare("INSERT INTO monitor_heartbeat VALUES (1, ?, 'github-actions')").bind(Date.now() - 31 * 60_000).run();
+  await db.prepare("INSERT INTO monitor_heartbeat VALUES (1, ?, 'github-actions')").bind(Date.now()).run();
+  await db.prepare("INSERT INTO monitor_check_origins VALUES ('workflow_dispatch', ?, '123')").bind(Date.now()).run();
+  assert.equal((await request('/api/monitor/health')).status, 503);
+  await db.prepare("INSERT INTO monitor_check_origins VALUES ('schedule', ?, '124')").bind(Date.now() - 31 * 60_000).run();
   const stale = await request('/api/monitor/health');
   assert.equal(stale.status, 503);
   assert.equal((await stale.json()).status, 'stale');
-  await db.prepare('UPDATE monitor_heartbeat SET checked_at=? WHERE id=1').bind(Date.now()).run();
+  await db.prepare("UPDATE monitor_check_origins SET checked_at=? WHERE trigger='schedule'").bind(Date.now()).run();
   const healthy = await request('/api/monitor/health');
   assert.equal(healthy.status, 200);
   assert.equal((await healthy.json()).status, 'healthy');
@@ -347,4 +351,74 @@ test('serves a private demo timeline and emits stable event IDs across repeat fa
   assert.equal(history.expected_at, null);
   assert.ok(history.resolved_at >= history.opened_at);
   assert.deepEqual(history.attempts.map((run) => run.status), ['succeeded', 'failed', 'failed']);
+});
+test('isolates backup cases from Contestly and validates schema even when SQLite integrity passes', async (context) => {
+  const { db, time } = await testMonitor(context);
+  const at = time();
+  const identity = (runId, job) => ({ runId, job, trigger: 'workflow_dispatch', attempt: 1 });
+  const badBackup = { phase: 'complete', expected_rows: 3, restored_rows: 3, integrity_ok: true,
+    required_tables_ok: false, checksum_match: false };
+  await recordStaging(db, identity('31', 'contestly'), { phase: 'start', scenario: 'layout' }, at);
+  await recordStaging(db, identity('31', 'contestly'), { phase: 'complete', raw_count: 0, unique_count: 0 }, at + 1);
+  await recordStaging(db, identity('32', 'backup'), { phase: 'start', scenario: 'error' }, at + 2);
+  const opened = await recordStaging(db, identity('32', 'backup'), badBackup, at + 3);
+  assert.equal(opened.failure_kind, 'backup_schema');
+  assert.equal(opened.evidence.restored_rows, 3);
+  assert.match(opened.source_url, /doddak-147\/batchwatch\/actions\/runs\/32/);
+  const two = await stagingStatus(db);
+  assert.equal(two.incidents.filter((item) => item.resolved_at == null).length, 2);
+
+  await recordStaging(db, identity('33', 'backup'), { phase: 'start', scenario: 'healthy' }, at + 4);
+  await recordStaging(db, identity('33', 'backup'), { ...badBackup, required_tables_ok: true, checksum_match: true }, at + 5);
+  const recovered = await stagingStatus(db);
+  assert.equal(recovered.snapshots.backup.id, 'backup-33-1');
+  assert.equal(recovered.incidents.find((item) => item.job === 'contestly').resolved_at, null);
+  const timeline = await stagingTimeline(db, recovered.incidents.find((item) => item.job === 'backup').id);
+  assert.deepEqual(timeline.attempts.map((item) => item.evidence.required_tables_ok), [true, false]);
+  assert.equal(recentAlerts([], recovered.incidents).filter((item) => item.job === 'backup').length, 2);
+});
+
+test('reports a due timer as missed even after a manual tick, and counts a real scheduler execution', async (context) => {
+  const { db, time, advance, monitor } = await testMonitor(context);
+  const { default: worker, runOperationsTick } = await import('../dist/server/index.js');
+  await runOperationsTick(db, 'github-actions', time, { trigger: 'workflow_dispatch', runId: '300' });
+  const start = (await monitor.dashboard()).settings.next_due_at;
+  advance(start - time() + scheduleGraceMs);
+  await runOperationsTick(db, 'github-actions', time, { trigger: 'workflow_run', runId: '301' });
+  let report = await readSevenDayReport(db, time());
+  assert.equal(report.jobs[0].missed, 1);
+  assert.equal(report.jobs[0].on_time, 0);
+  advance(start + scheduleIntervalMs - time());
+  await runOperationsTick(db, 'github-actions', time, { trigger: 'schedule', runId: '302' });
+  const staged = { runId: '303', trigger: 'workflow_dispatch', attempt: 1 };
+  await recordStaging(db, staged, { phase: 'start', scenario: 'healthy' }, time());
+  await recordStaging(db, staged, { phase: 'complete', raw_count: 6, unique_count: 6 }, time());
+  report = await readSevenDayReport(db, time());
+  assert.equal(report.jobs[0].on_time, 1);
+  assert.equal(report.jobs[0].evaluated, 2);
+  assert.equal(report.jobs[1].evaluated, 0);
+  assert.equal(report.jobs[1].latest_success_at, null);
+  const response = await worker.fetch(new Request('https://batchwatch.example/api/operations'), { DB: db });
+  const operations = await response.json();
+  assert.deepEqual(Object.fromEntries(Object.entries(operations.checks).map(([key, check]) => [key, check.run_id])),
+    { workflow_dispatch: '300', workflow_run: '301', schedule: '302' });
+});
+
+test('keeps recent scheduled report statuses and the recovery median separate', () => {
+  const report = summarizeSchedule({
+    policy: { interval: 100, offset: 0, grace: 40 },
+    enabledAt: 100,
+    since: 100, until: 602,
+    executions: [
+      { expected_at: 100, status: 'succeeded', finished_at: 130 },
+      { expected_at: 200, status: 'succeeded', finished_at: 250 },
+      { expected_at: 300, status: 'failed', finished_at: 320 },
+      { expected_at: 500, status: 'running', finished_at: null },
+    ],
+    recoveries: [{ opened_at: 10, resolved_at: 15 }, { opened_at: 20, resolved_at: 35 }],
+  });
+  assert.deepEqual([report.on_time, report.late, report.failed, report.missed, report.pending], [1, 1, 2, 1, 1]);
+  assert.equal(report.evaluated, 5);
+  assert.equal(report.median_recovery_ms, 10);
+  assert.equal(report.latest_success_at, 250);
 });
