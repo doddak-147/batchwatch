@@ -55,7 +55,9 @@ export async function readSevenDayReport(db, until = Date.now()) {
       "LEFT JOIN incidents i ON i.id=r.incident_id AND r.auto_retry_number IS NOT NULL " +
       "LEFT JOIN runs root ON root.id=i.origin_run_id OR (i.origin_run_id IS NULL AND root.slot_id=i.slot_id) " +
       "JOIN schedule_slots s ON s.id=COALESCE(r.slot_id,root.slot_id) " +
-      "WHERE r.scope=? AND (r.trigger='scheduled' OR (r.auto_retry_number IS NOT NULL AND root.trigger='scheduled')) AND s.kind='timer' " +
+      "WHERE r.scope=? AND s.kind='timer' AND (" +
+      "(r.trigger='scheduled' AND r.monitor_trigger IN ('schedule','fallback','local')) OR " +
+      "(r.auto_retry_number IS NOT NULL AND root.trigger='scheduled' AND root.monitor_trigger IN ('schedule','fallback','local'))) " +
       "AND s.scheduled_at BETWEEN ? AND ?",
     ).bind(operationsScope, since, until).all(),
     db.prepare(

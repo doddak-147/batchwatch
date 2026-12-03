@@ -493,11 +493,18 @@ test('reports a due timer as missed even after a manual tick, and counts a real 
   const { default: worker, runOperationsTick } = await import('../dist/server/index.js');
   await runOperationsTick(db, 'github-actions', time, { trigger: 'workflow_dispatch', runId: '300' });
   const start = (await monitor.dashboard()).settings.next_due_at;
+  await db.prepare("INSERT INTO schedule_slots (id, scheduled_at, deadline_at, kind) VALUES ('legacy-slot', ?, ?, 'timer')")
+    .bind(start - scheduleIntervalMs, start - scheduleIntervalMs + scheduleGraceMs).run();
+  await db.prepare(
+    "INSERT INTO runs (id, slot_id, trigger, input_mode, status, started_at, finished_at) " +
+    "VALUES ('legacy-run','legacy-slot','scheduled','healthy','succeeded',?,?)",
+  ).bind(start - scheduleIntervalMs, start - scheduleIntervalMs + 1).run();
   advance(start - time() + scheduleGraceMs);
   await runOperationsTick(db, 'github-actions', time, { trigger: 'workflow_run', runId: '301' });
   let report = await readSevenDayReport(db, time());
   assert.equal(report.jobs[0].missed, 1);
   assert.equal(report.jobs[0].on_time, 0);
+  assert.equal(report.jobs[0].latest_success_at, null);
   advance(start + scheduleIntervalMs - time());
   await runOperationsTick(db, 'github-actions', time, { trigger: 'schedule', runId: '302' });
   const staged = { runId: '303', trigger: 'workflow_dispatch', attempt: 1 };
