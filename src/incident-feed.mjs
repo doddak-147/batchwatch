@@ -18,13 +18,14 @@ export function recentAlerts(demoIncidents, stagingIncidents) {
 
 export async function incidentTimeline(db, scope, id) {
   const incident = await db.prepare(
-    'SELECT i.kind, i.opened_at, i.resolved_at, r.started_at AS first_started_at, s.scheduled_at AS expected_at ' +
+    'SELECT i.kind, i.opened_at, i.resolved_at, i.retry_due_at, i.retry_reason, i.retry_attempts, ' +
+    'r.started_at AS first_started_at, s.scheduled_at AS expected_at ' +
     'FROM incidents i LEFT JOIN runs r ON r.id=i.origin_run_id LEFT JOIN schedule_slots s ON s.id=COALESCE(i.slot_id,r.slot_id) ' +
     'WHERE i.scope=? AND i.id=?',
   ).bind(scope, id).first();
   if (!incident) throw new UserError(404, '장애 기록을 찾을 수 없습니다.');
   const { results } = await db.prepare(
-    'SELECT id, status, started_at, finished_at, unique_count, duplicate_count FROM runs ' +
+    'SELECT id, status, started_at, finished_at, unique_count, duplicate_count, auto_retry_number FROM runs ' +
     'WHERE scope=? AND (incident_id=? OR id=(SELECT origin_run_id FROM incidents WHERE id=?)) ORDER BY started_at DESC, rowid DESC LIMIT 30',
   ).bind(scope, id, id).all();
   return { ...incident, attempts: results };

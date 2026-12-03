@@ -23,7 +23,7 @@ export function collect(mode, sources) {
   const log = [{ level: 'info', stage: '원본 읽기', message: fixtures[mode] + ' 테스트 입력을 사용합니다.' }];
   if (mode === 'error') {
     log.push({ level: 'error', stage: '원본 읽기', message: '테스트 서버가 HTTP 503을 반환했습니다.' });
-    return { kind: 'execution', raw: null, unique: null, duplicates: null, records: [], log };
+    return { kind: 'execution', retryReason: 'http_503', raw: null, unique: null, duplicates: null, records: [], log };
   }
 
   let html = sources[mode === 'layout' ? 'layout' : 'healthy'];

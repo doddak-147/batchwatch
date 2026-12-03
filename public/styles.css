@@ -149,6 +149,7 @@ fieldset { min-width: 0; padding: 0; margin: 0; border: 0; }
 .status-pill.bad { background: var(--bad-bg); color: var(--bad); }
 .status-pill.warning { background: var(--warn-bg); color: var(--warn); }
 .status-pill.neutral { background: #eaf0ed; color: #405850; }
+.incident-retry { display: block; margin-top: .35rem; color: var(--muted); }
 .empty { min-height: 85px; display: grid; place-items: center; border-top: 1px solid #edf2f0; padding: 1rem; color: var(--muted); font-size: .9rem; text-align: center; }
 .empty.pending { color: var(--warn); background: #fffaf4; }
 .footer div { display: flex; gap: .8rem; flex-wrap: wrap; }

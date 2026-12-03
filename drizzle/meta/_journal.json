@@ -29,6 +29,13 @@
       "breakpoints": true,
       "idx": 3,
       "tag": "0003_report_and_backup"
+    },
+    {
+      "version": "6",
+      "when": 1796338000000,
+      "breakpoints": true,
+      "idx": 4,
+      "tag": "0004_fallback_and_retries"
     }
   ]
 }

@@ -8,7 +8,7 @@ const modes = {
 };
 const descriptions = {
   layout: '테스트 HTML의 목록 구조를 바꿔 수집 결과가 0건인 상황을 재현합니다.',
-  error: '원본 응답을 HTTP 503으로 설정해 수집 작업이 실패하는 상황을 재현합니다.',
+  error: 'HTTP 503 응답을 재현합니다. 자동 재시도가 끝나기 전에 원본을 복원하면 복구 과정을 확인할 수 있습니다.',
   missing: '예정 시각에 시작 신호를 보내지 않습니다. 5초의 유예 시간 뒤 장애를 감지합니다.',
   duplicate: '같은 출처 ID가 두 번 나타나는 목록을 입력해 품질 검사에 걸리는 상황을 재현합니다.',
 };
@@ -28,6 +28,8 @@ const runStatus = {
   failed: ['실패', 'bad'],
 };
 const triggers = { baseline: '초기 검증', manual: '수동 실행', scheduled: '예약 실행', retry: '복구 재실행' };
+const retryReasons = { http_503: '원본의 HTTP 503 응답', connection: '일시적인 연결 오류' };
+const retryLabel = (run) => run.auto_retry_number ? '자동 재시도 ' + run.auto_retry_number + '회차' : triggers[run.trigger];
 const timeFormat = new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 const dayFormat = new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', month: 'numeric', day: 'numeric' });
 const jobNames = { contestly: 'Contestly 수집', backup: 'SQLite 백업 복원' };
@@ -92,22 +94,23 @@ function renderMetrics(data) {
   $('last-status').textContent = last ? runStatus[last.status][0] : '–';
   $('last-status').classList.toggle('is-bad', last?.status === 'failed');
   $('last-status').classList.toggle('is-good', last?.status === 'succeeded');
-  $('last-time').textContent = last ? dateTime(last.started_at) + ' · ' + triggers[last.trigger] : '실행 대기';
+  $('last-time').textContent = last ? dateTime(last.started_at) + ' · ' + retryLabel(last) : '실행 대기';
   const { operations } = data;
   const next = operations.next_due_at;
   $('next-time').textContent = next ? timeFormat.format(next) : '–';
   $('next-day').textContent = next ? dayFormat.format(next) + ' · 15분 간격 · KST' : '예약 감시 준비 중';
-  const source = operations.source === 'github-actions' ? 'GitHub Actions' : '로컬 서버';
+  const source = { 'github-actions': 'GitHub Actions', fallback: '보조 예약', local: '로컬 서버' }[operations.source];
   $('operations-check').textContent = operations.checked_at
     ? source + ' · 최근 점검 ' + dateTime(operations.checked_at) + ' KST'
     : '아직 확인 기록이 없습니다.';
   $('operations-origins').innerHTML = [
-    ['자동 예약', operations.checks.schedule],
+    ['GitHub 정기 예약', operations.checks.schedule],
+    ['보조 예약', operations.checks.fallback],
     ['수동 점검', operations.checks.workflow_dispatch],
     ['CI 후 자동 점검', operations.checks.workflow_run],
   ].map(([label, check]) => '<span>' + label + ' · ' + escape(check ? dateTime(check.checked_at) : '기록 없음') + '</span>').join('');
   const health = {
-    healthy: ['감시 정상', 'good'],
+    healthy: [operations.heartbeat.source === 'fallback' ? '보조 예약 작동 중' : '감시 정상', 'good'],
     stale: ['감시 지연', 'bad'],
     waiting: ['첫 점검 대기', 'neutral'],
   }[operations.heartbeat.status];
@@ -165,8 +168,11 @@ function renderIncidents(data) {
     const retryButton = closed ? '' : '<button class="button primary compact" type="button" data-retry="' + escape(item.id) + '">재실행</button>';
     const detection = (item.kind === 'missing' ? '유예 종료 후 ' : '실행 후 ') + spanDuration(item.detected_after_ms);
     const resolution = closed ? ' · ' + dateTime(item.resolved_at) + ' 해결' : '';
+    const automatic = item.retry_due_at != null
+      ? '<small class="incident-retry">자동 재시도 예정 ' + escape(exactTime(item.retry_due_at)) + '</small>'
+      : '';
     return '<tr><td class="row-name">' + escape(incidentNames[item.kind]) + '</td><td>' +
-      (closed ? pill('해결', 'good') : pill('미해결', 'bad')) +
+      (closed ? pill('해결', 'good') : pill('미해결', 'bad')) + automatic +
       '</td><td class="muted-cell row-details">' + escape(dateTime(item.opened_at) + resolution) +
       '</td><td class="muted-cell row-details">' + escape(detection) + '</td><td><div class="table-actions">' +
       detailsButton(item.latest_run_id) + timelineButton(item.id) + retryButton + '</div></td></tr>';
@@ -183,7 +189,7 @@ function renderRuns(data) {
   }
   const rows = data.runs.map((run) => {
     const [label, style] = runStatus[run.status];
-    return '<tr><td class="row-name">' + escape(triggers[run.trigger]) + '</td><td>' + pill(label, style) + '</td>' +
+    return '<tr><td class="row-name">' + escape(retryLabel(run)) + '</td><td>' + pill(label, style) + '</td>' +
       '<td class="muted-cell row-details">' + escape(dateTime(run.started_at)) + '</td><td>' + count(run.raw_count) +
       '</td><td>' + count(run.duplicate_count) + '</td><td><div class="table-actions">' +
       detailsButton(run.id) + '</div></td></tr>';
@@ -336,7 +342,7 @@ async function perform(action) {
 async function showLog(id) {
   $('dialog-title').textContent = '실행 상세';
   const run = state.dashboard?.runs.find((item) => item.id === id) ?? await api('/api/runs/' + encodeURIComponent(id));
-  $('dialog-summary').textContent = triggers[run.trigger] + ' · ' + runStatus[run.status][0] + ' · ' +
+  $('dialog-summary').textContent = retryLabel(run) + ' · ' + runStatus[run.status][0] + ' · ' +
     dateTime(run.started_at) + ' KST · ' + modes[run.input_mode];
   const duration = run.finished_at == null ? null : run.finished_at - run.started_at;
   const log = '<dl class="log-summary"><div><dt>실행 시간</dt><dd>' + spanDuration(duration) +
@@ -366,13 +372,18 @@ async function showTimeline(id, source) {
     ['감지', exactTime(info.opened_at) + ' · ' + spanDuration(Math.max(0, detectedIn)) + ' 후'],
     ['복구', info.resolved_at == null ? '미해결' : exactTime(info.resolved_at) + ' · 감지 후 ' + spanDuration(info.resolved_at - info.opened_at)],
   ];
+  if (source === 'demo' && (info.retry_reason || info.retry_attempts)) {
+    timeline.push(['자동 재시도', info.retry_attempts + ' / 2회 완료']);
+    if (info.retry_reason) timeline.push(['재시도 사유', retryReasons[info.retry_reason]]);
+    if (info.retry_due_at != null) timeline.push(['다음 재시도 예정', exactTime(info.retry_due_at)]);
+  }
   const rows = info.attempts.map((run) => {
     const [label, style] = runStatus[run.status];
     const detail = run.evidence ? '복원 ' + count(run.evidence.restored_rows) +
       ' · 무결성 ' + (run.evidence.integrity_ok ? '통과' : '실패') +
       ' · 필수 테이블 ' + (run.evidence.required_tables_ok ? '통과' : '실패') +
       ' · 체크섬 ' + (run.evidence.checksum_match ? '일치' : '불일치') :
-      '고유 ID ' + count(run.unique_count) + ' · 중복 ' + count(run.duplicate_count);
+      (run.auto_retry_number ? retryLabel(run) + ' · ' : '') + '고유 ID ' + count(run.unique_count) + ' · 중복 ' + count(run.duplicate_count);
     return '<li><strong>' + escape(exactTime(run.started_at)) + '</strong>' + pill(label, style) +
       ' <span>' + escape(detail) + '</span> ' +
       (run.source_url ? sourceLink(run.source_url) : detailsButton(run.id)) + '</li>';
@@ -445,9 +456,12 @@ function selectNavigation() {
 window.addEventListener('hashchange', selectNavigation);
 selectNavigation();
 refresh().catch((error) => setNotice(error.message, true));
-async function refreshExpiredSlot() {
+async function processDueDemoWork() {
+  const now = Date.now() + state.serverOffset;
   const deadline = state.dashboard?.pending_demo_until;
-  if (!deadline || Date.now() + state.serverOffset < deadline || state.polling || state.busy || document.hidden) return;
+  const retryDue = state.dashboard?.incidents.some((item) => item.retry_due_at != null && item.retry_due_at <= now);
+  const missingDue = deadline != null && deadline <= now;
+  if ((!missingDue && !retryDue) || state.polling || state.busy || document.hidden) return;
   state.polling = true;
   try {
     await api('/api/demo/pulse', {});
@@ -459,7 +473,7 @@ async function refreshExpiredSlot() {
     state.polling = false;
   }
 }
-setInterval(refreshExpiredSlot, 1000);
+setInterval(processDueDemoWork, 1000);
 setInterval(() => {
   if (!document.hidden && !state.busy && !state.polling) refresh().then(announce).catch((error) => setNotice(error.message, true));
 }, 30000);

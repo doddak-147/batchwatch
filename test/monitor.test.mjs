@@ -6,11 +6,12 @@ import { before, test } from 'node:test';
 import { SignJWT, generateKeyPair } from 'jose';
 import { loadMigrations, openLocalDatabase } from '../src/local-db.mjs';
 import { verifyScheduler } from '../src/scheduler-auth.mjs';
+import { collect } from '../src/collector.mjs';
 import { purgeExpiredSessions } from '../src/sessions.mjs';
 import { closeInterruptedStaging, recordStaging, stagingStatus } from '../src/staging.mjs';
 import { recentAlerts, stagingTimeline } from '../src/incident-feed.mjs';
 import { readSevenDayReport, summarizeSchedule } from '../src/operating-report.mjs';
-import { createMonitor, demoGraceMs, runTimeoutMs, scheduleGraceMs, scheduleIntervalMs } from '../src/monitor.mjs';
+import { createMonitor, demoGraceMs, demoRetryDelays, fallbackMinAgeMs, runTimeoutMs, scheduleGraceMs, scheduleIntervalMs } from '../src/monitor.mjs';
 
 const read = (name) => readFile(new URL('../' + name, import.meta.url), 'utf8');
 const schema = await loadMigrations();
@@ -132,6 +133,112 @@ test('allows only one concurrent retry that resolves the same incident', async (
   assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1);
   assert.equal(results.find((result) => result.status === 'rejected').reason.status, 409);
   assert.equal((await monitor.dashboard()).runs.filter((run) => run.incident_id === incident.id).length, 1);
+});
+
+test('backs off retryable errors, exhausts the two-attempt budget and preserves the snapshot', async (context) => {
+  const { db, time, advance } = await testMonitor(context);
+  const demo = createMonitor(db, sources, time, 'retry-demo');
+  await demo.ensureStarted();
+  const initial = await demo.dashboard();
+  await demo.runScenario('error');
+  let dashboard = await demo.dashboard();
+  assert.equal(dashboard.incidents[0].retry_due_at, time() + demoRetryDelays[0]);
+  assert.equal(dashboard.incidents[0].retry_reason, 'http_503');
+
+  advance(demoRetryDelays[0] - 1);
+  await demo.maintain();
+  assert.equal((await demo.dashboard()).runs.length, 2);
+  advance(1);
+  await Promise.all([demo.maintain(), demo.maintain()]);
+  dashboard = await demo.dashboard();
+  assert.equal(dashboard.runs.length, 3);
+  assert.equal(dashboard.incidents[0].retry_due_at, time() + demoRetryDelays[1]);
+  assert.equal(dashboard.incidents[0].retry_attempts, 1);
+  advance(demoRetryDelays[1]);
+  await Promise.all([demo.maintain(), demo.maintain()]);
+  advance(60_000);
+  await demo.maintain();
+  dashboard = await demo.dashboard();
+  assert.equal(dashboard.incidents.length, 1);
+  assert.equal(dashboard.open_count, 1);
+  assert.equal(dashboard.incidents[0].retry_due_at, null);
+  assert.equal(dashboard.incidents[0].retry_attempts, 2);
+  assert.deepEqual(dashboard.runs.filter((run) => run.auto_retry_number).map((run) => run.auto_retry_number), [2, 1]);
+  assert.deepEqual(dashboard.snapshot, initial.snapshot);
+});
+
+test('retries a temporary connection error and counts recovery in the original scheduled slot', async (context) => {
+  const { db, time, advance } = await testMonitor(context);
+  const { runOperationsTick } = await import('../dist/server/index.js');
+  await runOperationsTick(db, 'local', time);
+  let fail = true;
+  const monitor = createMonitor(db, sources, time, 'operations', (mode, input) => {
+    if (fail) throw new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } });
+    return collect(mode, input);
+  });
+  const due = (await monitor.dashboard()).settings.next_due_at;
+  advance(due - time());
+  await monitor.maintain('schedule');
+  const [firstCase] = (await monitor.dashboard()).incidents;
+  assert.equal(firstCase.retry_reason, 'connection');
+  assert.equal(firstCase.retry_due_at, time() + 30_000);
+  fail = false;
+  advance(firstCase.retry_due_at - time());
+  await monitor.maintain('fallback');
+  const final = await monitor.dashboard();
+  assert.equal(final.incidents[0].id, firstCase.id);
+  assert.equal(final.incidents[0].state, 'resolved');
+  assert.equal(final.runs[0].auto_retry_number, 1);
+  const report = await readSevenDayReport(db, time());
+  assert.equal(report.jobs[0].on_time, 1);
+  assert.equal(report.jobs[0].evaluated, 1);
+  assert.equal(report.jobs[0].recovery_count, 1);
+});
+
+test('uses the backup scheduler for missed slots and does not repeat work the primary scheduler claimed', async (context) => {
+  const { db, time, advance, monitor } = await testMonitor(context);
+  const { runOperationsTick } = await import('../dist/server/index.js');
+  await runOperationsTick(db, 'github-actions', time, { trigger: 'workflow_dispatch', runId: '401' });
+  const due = (await monitor.dashboard()).settings.next_due_at;
+  advance(due - time() + scheduleGraceMs + 1);
+  await runOperationsTick(db, 'github-actions', time, { trigger: 'workflow_dispatch', runId: '402' });
+  assert.equal((await readSevenDayReport(db, time())).jobs[0].missed, 1);
+  await runOperationsTick(db, 'fallback', time, { trigger: 'fallback' });
+  let dashboard = await monitor.dashboard();
+  assert.equal(dashboard.incidents[0].state, 'resolved');
+  assert.equal(dashboard.runs[0].monitor_trigger, 'fallback');
+  assert.equal((await readSevenDayReport(db, time())).jobs[0].late, 1);
+
+  advance(due + scheduleIntervalMs + fallbackMinAgeMs - time());
+  await Promise.all([
+    runOperationsTick(db, 'github-actions', time, { trigger: 'schedule', runId: '403' }),
+    runOperationsTick(db, 'fallback', time, { trigger: 'fallback' }),
+  ]);
+  dashboard = await monitor.dashboard();
+  assert.equal(dashboard.runs.filter((run) => run.trigger === 'scheduled').length, 2);
+  const report = await readSevenDayReport(db, time());
+  assert.equal(report.jobs[0].on_time, 1);
+  assert.equal(report.jobs[0].late, 1);
+});
+
+test('permits the backup scheduler mutation for the configured Sites principal only', async (context) => {
+  const { db } = await testMonitor(context);
+  const owner = 'allowed-owner';
+  const call = (mode, identity) => httpWorker.fetch(new Request('https://batchwatch.example/mcp', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(identity ? { 'oai-authenticated-user-id': identity } : {}) },
+    body: JSON.stringify({
+      jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'batchwatch_scheduled_check', arguments: { mode } },
+    }),
+  }), { DB: db, BATCHWATCH_SCHEDULER_OWNER_ID: owner }).then((response) => response.json());
+  for (const identity of [null, 'other-visitor']) {
+    assert.equal((await call('run', identity)).result.isError, true);
+  }
+  assert.equal(JSON.parse((await call('status', owner)).result.content[0].text).status, 'ready');
+  assert.equal(await db.prepare('SELECT * FROM monitor_fallback_heartbeat').first(), null);
+  assert.equal(JSON.parse((await call('run', owner)).result.content[0].text).status, 'checked');
+  assert.ok(await db.prepare('SELECT checked_at FROM monitor_fallback_heartbeat').first());
 });
 
 test('reports an unfinished run when its execution timeout is reached', async (context) => {

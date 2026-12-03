@@ -10,6 +10,7 @@ import { closeInterruptedStaging, recordStaging, stagingStatus } from './staging
 import { stagingJobs } from './job-policies.mjs';
 import { readSevenDayReport } from './operating-report.mjs';
 import { incidentTimeline, recentAlerts, stagingTimeline } from './incident-feed.mjs';
+import { siteScheduler } from './site-scheduler.mjs';
 
 const assetMap = new Map([
   ['/', [html, 'text/html; charset=utf-8']],
@@ -17,6 +18,7 @@ const assetMap = new Map([
   ['/app.js', [js, 'text/javascript; charset=utf-8']],
 ]);
 export const heartbeatTimeoutMs = 30 * 60_000;
+const fallbackHeartbeatTimeoutMs = 75 * 60_000;
 const noStore = {
   'Content-Security-Policy': "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'",
   'X-Content-Type-Options': 'nosniff',
@@ -32,19 +34,31 @@ export function monitorFor(database, now, scope) {
   return createMonitor(database, { healthy, layout }, now, scope);
 }
 
-export function evaluateHeartbeat(checkedAt, at = Date.now(), enabledAt = null) {
+export function evaluateHeartbeat(checkedAt, at = Date.now(), enabledAt = null, threshold = heartbeatTimeoutMs) {
   const age = checkedAt == null ? null : Math.max(0, at - checkedAt);
-  const late = checkedAt == null && enabledAt != null && at - enabledAt >= heartbeatTimeoutMs;
+  const late = checkedAt == null && enabledAt != null && at - enabledAt >= threshold;
   return {
-    status: age == null ? (late ? 'stale' : 'waiting') : age >= heartbeatTimeoutMs ? 'stale' : 'healthy',
+    status: age == null ? (late ? 'stale' : 'waiting') : age >= threshold ? 'stale' : 'healthy',
     checked_at: checkedAt,
     age_ms: age,
-    threshold_ms: heartbeatTimeoutMs,
+    threshold_ms: threshold,
   };
 }
 
+function schedulerHealth(heartbeat, primary, fallback, enabledAt, at = Date.now()) {
+  if (heartbeat?.source === 'local') {
+    return { ...evaluateHeartbeat(heartbeat.checked_at, at, enabledAt), source: 'local' };
+  }
+  const github = evaluateHeartbeat(primary?.checked_at ?? null, at, enabledAt);
+  const backup = evaluateHeartbeat(fallback?.checked_at ?? null, at, enabledAt, fallbackHeartbeatTimeoutMs);
+  if (github.status !== 'healthy' && fallback && (backup.status === 'healthy' || primary == null)) {
+    return { ...backup, source: 'fallback' };
+  }
+  return { ...github, source: primary ? 'github-actions' : null };
+}
+
 export async function operationStatus(db) {
-  const [settings, heartbeat, missed, successful, latest, checks, baseline] = await Promise.all([
+  const [settings, heartbeat, missed, successful, latest, checks, baseline, fallback] = await Promise.all([
     db.prepare('SELECT next_due_at FROM monitor_settings WHERE scope=?').bind(operationsScope).first(),
     db.prepare('SELECT checked_at, source FROM monitor_heartbeat WHERE id=1').first(),
     db.prepare("SELECT COUNT(*) AS total FROM incidents WHERE scope=? AND kind='missing'").bind(operationsScope).first(),
@@ -52,12 +66,14 @@ export async function operationStatus(db) {
     db.prepare("SELECT MAX(finished_at) AS finished_at FROM runs WHERE scope=? AND trigger='scheduled' AND status='succeeded'").bind(operationsScope).first(),
     db.prepare('SELECT trigger, checked_at, run_id FROM monitor_check_origins').all(),
     db.prepare('SELECT started_at FROM monitor_report_settings WHERE id=1').first(),
+    db.prepare('SELECT checked_at FROM monitor_fallback_heartbeat WHERE id=1').first(),
   ]);
   const origins = Object.fromEntries(checks.results.map(({ trigger, ...check }) => [trigger, check]));
-  const scheduledAt = heartbeat?.source === 'local' ? heartbeat.checked_at : (origins.schedule?.checked_at ?? null);
+  if (fallback) origins.fallback = fallback;
   return {
     next_due_at: settings?.next_due_at ?? null, checked_at: heartbeat?.checked_at ?? null,
-    source: heartbeat?.source ?? null, heartbeat: evaluateHeartbeat(scheduledAt, Date.now(), baseline?.started_at ?? null), missed_slots: missed.total, successful_slots: successful.total,
+    source: heartbeat?.source ?? null, heartbeat: schedulerHealth(heartbeat, origins.schedule, fallback, baseline?.started_at ?? null),
+    missed_slots: missed.total, successful_slots: successful.total,
     latest_success_at: latest.finished_at,
     checks: origins,
   };
@@ -72,7 +88,12 @@ export async function runOperationsTick(db, source, now = Date.now, origin = nul
     'INSERT INTO monitor_heartbeat (id, checked_at, source) VALUES (1, ?, ?) ' +
     'ON CONFLICT(id) DO UPDATE SET checked_at=excluded.checked_at, source=excluded.source WHERE excluded.checked_at>=checked_at',
   ).bind(checkedAt, source)];
-  if (origin) {
+  if (origin?.trigger === 'fallback') {
+    updates.push(db.prepare(
+      'INSERT INTO monitor_fallback_heartbeat (id, checked_at) VALUES (1, ?) ' +
+      'ON CONFLICT(id) DO UPDATE SET checked_at=excluded.checked_at WHERE excluded.checked_at>=checked_at',
+    ).bind(checkedAt));
+  } else if (origin) {
     updates.push(db.prepare(
       'INSERT INTO monitor_check_origins (trigger, checked_at, run_id) VALUES (?, ?, ?) ' +
       'ON CONFLICT(trigger) DO UPDATE SET checked_at=excluded.checked_at, run_id=excluded.run_id WHERE excluded.checked_at>=checked_at',
@@ -123,6 +144,12 @@ export default {
     try {
       const db = env.DB;
       const { pathname } = url;
+      if (request.method === 'POST' && pathname === '/mcp') {
+        return json(await siteScheduler(
+          await jsonInput(request), request.headers.get('oai-authenticated-user-id'), env.BATCHWATCH_SCHEDULER_OWNER_ID,
+          () => operationStatus(db), () => runOperationsTick(db, 'fallback', Date.now, { trigger: 'fallback' }),
+        ));
+      }
       if (request.method === 'GET' && pathname === '/api/health') {
         if (!db) return json({ status: 'unavailable' }, 503);
         await db.prepare('SELECT scope FROM monitor_settings LIMIT 1').first();
@@ -130,13 +157,13 @@ export default {
       }
       if (request.method === 'GET' && pathname === '/api/monitor/health') {
         if (!db) return json(evaluateHeartbeat(null), 503);
-        const [heartbeat, scheduled, baseline] = await Promise.all([
+        const [heartbeat, scheduled, baseline, fallback] = await Promise.all([
           db.prepare('SELECT checked_at, source FROM monitor_heartbeat WHERE id=1').first(),
           db.prepare("SELECT checked_at FROM monitor_check_origins WHERE trigger='schedule'").first(),
           db.prepare('SELECT started_at FROM monitor_report_settings WHERE id=1').first(),
+          db.prepare('SELECT checked_at FROM monitor_fallback_heartbeat WHERE id=1').first(),
         ]);
-        const checkedAt = heartbeat?.source === 'local' ? heartbeat.checked_at : (scheduled?.checked_at ?? null);
-        const status = evaluateHeartbeat(checkedAt, Date.now(), baseline?.started_at ?? null);
+        const status = schedulerHealth(heartbeat, scheduled, fallback, baseline?.started_at ?? null);
         return json(status, status.status === 'healthy' ? 200 : 503);
       }
       if (request.method === 'GET' && pathname === '/api/operations') {

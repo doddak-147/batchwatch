@@ -6,6 +6,15 @@ export const operationsScope = 'operations';
 const maxSlotsPerCheck = 96;
 export const demoGraceMs = 5_000;
 export const runTimeoutMs = 60_000;
+export const fallbackMinAgeMs = 7 * 60_000;
+export const fallbackLookbackMs = 75 * 60_000;
+export const demoRetryDelays = [3_000, 8_000];
+const operationalRetryDelays = [30_000, 120_000];
+const connectionErrors = new Set(['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT']);
+
+export function isScheduledCheck(trigger) {
+  return ['schedule', 'fallback', 'local'].includes(trigger);
+}
 
 export class UserError extends Error {
   constructor(status, message) {
@@ -14,12 +23,16 @@ export class UserError extends Error {
   }
 }
 
-export function createMonitor(db, sources, now = Date.now, scope = operationsScope) {
+export function createMonitor(db, sources, now = Date.now, scope = operationsScope, collectInput = collect) {
   const operational = scope === operationsScope;
   const query = (sql, ...values) => db.prepare(sql).bind(...values);
+  const retryDelays = operational ? operationalRetryDelays : demoRetryDelays;
 
-  async function finishRun(id, result, at) {
+  async function finishRun(id, result, at, autoRetryNumber = null) {
     const status = result.kind ? 'failed' : 'succeeded';
+    const retryReason = result.retryReason ?? null;
+    const retryDelay = retryReason && retryDelays[autoRetryNumber ?? 0];
+    const retryDueAt = retryDelay ? at + retryDelay : null;
     const changes = [query(
       "UPDATE runs SET status=?, finished_at=?, raw_count=?, unique_count=?, duplicate_count=?, failure_kind=?, log_json=? WHERE id=? AND scope=? AND status='running'",
       status, at, result.raw, result.unique, result.duplicates, result.kind, JSON.stringify(result.log), id, scope,
@@ -27,13 +40,17 @@ export function createMonitor(db, sources, now = Date.now, scope = operationsSco
 
     if (result.kind) {
       changes.push(query(
-        "INSERT OR IGNORE INTO incidents (id, origin_run_id, latest_run_id, kind, state, opened_at, detected_after_ms, scope) " +
-        "SELECT 'run-' || id, id, id, failure_kind, 'open', finished_at, finished_at - started_at, scope " +
-        "FROM runs WHERE id=? AND status='failed' AND finished_at=? AND incident_id IS NULL AND scope=?", id, at, scope,
+        "INSERT OR IGNORE INTO incidents (id, origin_run_id, latest_run_id, kind, state, opened_at, detected_after_ms, scope, retry_reason, retry_due_at) " +
+        "SELECT 'run-' || id, id, id, failure_kind, 'open', finished_at, finished_at - started_at, scope, ?, ? " +
+        "FROM runs WHERE id=? AND status='failed' AND finished_at=? AND incident_id IS NULL AND scope=?", retryReason, retryDueAt, id, at, scope,
       ));
       changes.push(query(
-        "UPDATE incidents SET latest_run_id=? WHERE state='open' AND id IN " +
-        "(SELECT incident_id FROM runs WHERE id=? AND status='failed' AND finished_at=? AND scope=?)", id, id, at, scope,
+        "UPDATE incidents SET latest_run_id=?, retry_attempts=MAX(retry_attempts, COALESCE(?,0)), retry_reason=COALESCE(?,retry_reason), " +
+        "retry_due_at=CASE WHEN ? IS NULL OR MAX(retry_attempts,COALESCE(?,0))>=? THEN NULL " +
+        "WHEN ? IS NULL THEN MIN(COALESCE(retry_due_at,?),?) ELSE ? END WHERE state='open' AND id IN " +
+        "(SELECT incident_id FROM runs WHERE id=? AND status='failed' AND finished_at=? AND scope=?)",
+        id, autoRetryNumber, retryReason, retryDueAt, autoRetryNumber, retryDelays.length, autoRetryNumber,
+        retryDueAt, retryDueAt, retryDueAt, id, at, scope,
       ));
     } else {
       for (const { external_id, title } of result.records) {
@@ -44,31 +61,43 @@ export function createMonitor(db, sources, now = Date.now, scope = operationsSco
         ));
       }
       changes.push(query(
-        "UPDATE incidents SET latest_run_id=?, state='resolved', resolved_at=? WHERE state='open' AND id IN " +
-        "(SELECT incident_id FROM runs WHERE id=? AND status='succeeded' AND finished_at=? AND scope=?)", id, at, id, at, scope,
+        "UPDATE incidents SET latest_run_id=?, state='resolved', resolved_at=?, retry_due_at=NULL, " +
+        "retry_attempts=MAX(retry_attempts,COALESCE(?,0)) WHERE state='open' AND id IN " +
+        "(SELECT incident_id FROM runs WHERE id=? AND status='succeeded' AND finished_at=? AND scope=?)",
+        id, at, autoRetryNumber, id, at, scope,
       ));
     }
     await db.batch(changes);
   }
 
-  async function execute({ mode, trigger, id = crypto.randomUUID(), slotId = null, incidentId = null, parentId = null, monitorTrigger = null }) {
+  async function execute({
+    mode, trigger, id = crypto.randomUUID(), slotId = null, incidentId = null, parentId = null,
+    monitorTrigger = null, autoRetryNumber = null,
+  }) {
+    const at = now();
     const start = await query(
-      "INSERT OR IGNORE INTO runs (id, slot_id, incident_id, parent_run_id, trigger, input_mode, status, started_at, scope, monitor_trigger) " +
-      "SELECT ?, ?, ?, ?, ?, ?, 'running', ?, ?, ? " +
-      "WHERE (? IS NULL OR NOT EXISTS (SELECT 1 FROM incidents WHERE slot_id=?)) " +
-      "AND (? IS NULL OR EXISTS (SELECT 1 FROM incidents WHERE id=? AND scope=? AND state='open'))",
-      id, slotId, incidentId, parentId, trigger, mode, now(), scope, monitorTrigger, slotId, slotId, incidentId, incidentId, scope,
+      "INSERT OR IGNORE INTO runs (id, slot_id, incident_id, parent_run_id, trigger, input_mode, status, started_at, scope, monitor_trigger, auto_retry_number) " +
+      "SELECT ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ? " +
+      "WHERE (? IS NULL OR NOT EXISTS (SELECT 1 FROM incidents WHERE slot_id=? AND id IS NOT ?)) " +
+      "AND (? IS NULL OR EXISTS (SELECT 1 FROM incidents WHERE id=? AND scope=? AND state='open' AND latest_run_id IS ? " +
+      "AND (? IS NULL OR (retry_attempts+1=? AND retry_due_at<=?))))",
+      id, slotId, incidentId, parentId, trigger, mode, at, scope, monitorTrigger, autoRetryNumber,
+      slotId, slotId, incidentId, incidentId, incidentId, scope, parentId, autoRetryNumber, autoRetryNumber, at,
     ).run();
     if (!start.meta.changes) return null;
 
     let result;
     try {
-      result = collect(mode, sources);
+      result = await collectInput(mode, sources);
     } catch (error) {
-      console.error('Fixture execution failed:', error);
-      result = interruption('execution', '테스트 입력을 읽는 중 예외가 발생했습니다.');
+      if (connectionErrors.has(error?.cause?.code ?? error?.code)) {
+        result = { ...interruption('execution', '일시적인 원본 연결 오류가 발생했습니다.'), retryReason: 'connection' };
+      } else {
+        console.error('Fixture execution failed:', error);
+        result = interruption('execution', '테스트 입력을 읽는 중 예외가 발생했습니다.');
+      }
     }
-    await finishRun(id, result, now());
+    await finishRun(id, result, now(), autoRetryNumber);
     return id;
   }
 
@@ -115,15 +144,34 @@ export function createMonitor(db, sources, now = Date.now, scope = operationsSco
       ]);
     }
 
-    if (!['schedule', 'local'].includes(monitorTrigger)) return;
+    if (!isScheduledCheck(monitorTrigger)) return;
+    const fallback = monitorTrigger === 'fallback';
     const due = await query(
-      "SELECT id FROM schedule_slots WHERE scope=? AND kind='timer' AND scheduled_at<=? AND deadline_at>? " +
-      "AND NOT EXISTS (SELECT 1 FROM runs WHERE slot_id=schedule_slots.id) " +
-      "AND NOT EXISTS (SELECT 1 FROM incidents WHERE slot_id=schedule_slots.id) " +
-      "ORDER BY scheduled_at LIMIT 4", scope, at, at,
+      "SELECT s.id, i.id AS incident_id, i.latest_run_id FROM schedule_slots s LEFT JOIN incidents i ON i.slot_id=s.id " +
+      "WHERE s.scope=? AND s.kind='timer' AND s.scheduled_at<=? " +
+      "AND ((?=0 AND s.deadline_at>? AND i.id IS NULL) OR (?=1 AND s.scheduled_at>=? AND (i.id IS NULL OR i.state='open'))) " +
+      "AND NOT EXISTS (SELECT 1 FROM runs WHERE slot_id=s.id) ORDER BY s.scheduled_at LIMIT 6",
+      scope, fallback ? at - fallbackMinAgeMs : at, Number(fallback), at, Number(fallback), at - fallbackLookbackMs,
     ).all();
     for (const slot of due.results) {
-      await execute({ mode: input_mode, trigger: 'scheduled', slotId: slot.id, monitorTrigger });
+      await execute({
+        mode: input_mode, trigger: 'scheduled', slotId: slot.id, monitorTrigger,
+        incidentId: slot.incident_id, parentId: slot.latest_run_id,
+      });
+    }
+  }
+
+  async function processRetries(at) {
+    const due = await query(
+      "SELECT i.id, i.latest_run_id, i.retry_attempts, settings.input_mode FROM incidents i " +
+      "JOIN monitor_settings settings ON settings.scope=i.scope WHERE i.scope=? AND i.state='open' " +
+      "AND i.retry_due_at<=? ORDER BY i.retry_due_at LIMIT 10", scope, at,
+    ).all();
+    for (const item of due.results) {
+      await execute({
+        mode: item.input_mode, trigger: 'retry', incidentId: item.id,
+        parentId: item.latest_run_id, autoRetryNumber: item.retry_attempts + 1,
+      });
     }
   }
 
@@ -139,10 +187,13 @@ export function createMonitor(db, sources, now = Date.now, scope = operationsSco
       "AND NOT EXISTS (SELECT 1 FROM incidents WHERE slot_id=schedule_slots.id)", at, at, scope, at,
     ).run();
 
-    const interrupted = await query("SELECT id FROM runs WHERE scope=? AND status='running' AND started_at<=? LIMIT 20", scope, at - runTimeoutMs).all();
+    const interrupted = await query(
+      "SELECT id, auto_retry_number FROM runs WHERE scope=? AND status='running' AND started_at<=? LIMIT 20", scope, at - runTimeoutMs,
+    ).all();
     for (const run of interrupted.results) {
-      await finishRun(run.id, interruption('timeout', '60초 안에 실행 완료 신호를 받지 못했습니다.'), at);
+      await finishRun(run.id, interruption('timeout', '60초 안에 실행 완료 신호를 받지 못했습니다.'), at, run.auto_retry_number);
     }
+    if (!operational || isScheduledCheck(monitorTrigger)) await processRetries(at);
   }
 
   async function dashboard() {

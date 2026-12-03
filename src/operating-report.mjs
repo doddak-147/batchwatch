@@ -51,8 +51,12 @@ export async function readSevenDayReport(db, until = Date.now()) {
     db.prepare('SELECT started_at FROM monitor_report_settings WHERE id=1').first(),
     db.prepare('SELECT next_due_at FROM monitor_settings WHERE scope=?').bind(operationsScope).first(),
     db.prepare(
-      "SELECT s.scheduled_at AS expected_at, r.status, r.finished_at FROM runs r JOIN schedule_slots s ON s.id=r.slot_id " +
-      "WHERE r.scope=? AND r.trigger='scheduled' AND r.monitor_trigger IN ('schedule','local') AND s.scheduled_at BETWEEN ? AND ?",
+      "SELECT s.scheduled_at AS expected_at, r.status, r.finished_at FROM runs r " +
+      "LEFT JOIN incidents i ON i.id=r.incident_id AND r.auto_retry_number IS NOT NULL " +
+      "LEFT JOIN runs root ON root.id=i.origin_run_id OR (i.origin_run_id IS NULL AND root.slot_id=i.slot_id) " +
+      "JOIN schedule_slots s ON s.id=COALESCE(r.slot_id,root.slot_id) " +
+      "WHERE r.scope=? AND (r.trigger='scheduled' OR (r.auto_retry_number IS NOT NULL AND root.trigger='scheduled')) AND s.kind='timer' " +
+      "AND s.scheduled_at BETWEEN ? AND ?",
     ).bind(operationsScope, since, until).all(),
     db.prepare(
       'SELECT i.opened_at, i.resolved_at FROM incidents i LEFT JOIN runs r ON r.id=i.origin_run_id ' +
