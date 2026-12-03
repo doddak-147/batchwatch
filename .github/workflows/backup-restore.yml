@@ -1,0 +1,34 @@
+name: BatchWatch SQLite restore rehearsal
+
+on:
+  schedule:
+    - cron: '23 0 * * *'
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: 백업 복원 시나리오
+        type: choice
+        options: [healthy, error]
+        default: healthy
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: batchwatch-sqlite-restore
+  cancel-in-progress: false
+
+jobs:
+  restore:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      BATCHWATCH_URL: https://batchwatch-doyoon.dle7908.chatgpt.site
+      BATCHWATCH_SCENARIO: ${{ inputs.scenario || 'healthy' }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: node scripts/run-backup.mjs

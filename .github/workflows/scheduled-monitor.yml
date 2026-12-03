@@ -2,8 +2,12 @@ name: BatchWatch scheduled monitor
 
 on:
   schedule:
-    - cron: '4,19,34,49 * * * *'
+    - cron: '5,20,35,50 * * * *'
   workflow_dispatch:
+  workflow_run:
+    workflows: [BatchWatch CI]
+    types: [completed]
+    branches: [main]
 
 permissions:
   contents: read
@@ -15,6 +19,11 @@ concurrency:
 
 jobs:
   check:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
