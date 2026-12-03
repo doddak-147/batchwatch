@@ -15,6 +15,12 @@
 
 테스트 수집기는 Contestly의 위비티 목록 어댑터와 같은 `ul.list > li .tit a[href]` 선택자와 `ix` 식별자를 사용합니다. 시연은 저장소에 포함한 HTML과 응답 오류를 사용합니다. [Contestly 수집 어댑터](https://github.com/doddak-147/contest-project/blob/main/scripts/sources/wevity.py)
 
+## 연동 수집과 감시 상태
+
+- **감시 정상·지연**은 BatchWatch가 마지막 예약 점검을 기록한 시각으로 계산합니다. 30분 이상 점검 기록이 갱신되지 않으면 대시보드에 감시 지연을 표시합니다. [외부 헬스체크](https://batchwatch-doyoon.dle7908.chatgpt.site/api/monitor/health)는 정상일 때 HTTP 200, 첫 점검 대기 또는 지연 중일 때 HTTP 503을 반환합니다.
+- **Contestly 연동 수집**에서 별도 GitHub Actions 워크플로의 시작과 종료 상태, 파싱 건수, 실패 원인, 원본 실행 로그를 확인할 수 있습니다. 워크플로는 매시 12분(UTC)에 Contestly의 기존 Python 파서에 테스트 HTML을 전달합니다. GitHub OIDC로 검증한 실행 ID와 시도 번호를 사용하며 공개 데모나 운영 수집 DB에 테스트 데이터를 쓰지 않습니다. [Contestly 연동 워크플로](https://github.com/doddak-147/contest-project/actions/workflows/batchwatch-staging.yml)
+- **장애·복구 알림**에서 최초 감지와 복구 완료를 각각 한 건씩 보여줍니다. 연속 실패는 열린 장애에 시도로 추가되고, 정상 결과가 확인되면 같은 장애가 해결됩니다. 시간 이력을 열면 예정·시작·감지·복구 시각과 시도별 결과를 볼 수 있습니다.
+
 ## 동작 방식
 
 ```mermaid
@@ -61,7 +67,7 @@ npm test
 npm run build
 ```
 
-자동 테스트 12개가 정상 데이터 보존, 실패·복구, 동시 재실행, 여러 예약 누락 수집, 방문자 격리, 세션 초기화, 저장소 재시작, 읽기 API의 부작용 여부, 예약 인증을 검증합니다. GitHub Actions에서 같은 테스트와 배포 빌드를 실행합니다.
+자동 테스트 15개가 정상 데이터 보존, 실패·복구, 동시 재실행, 여러 예약 누락 수집, 방문자 격리, 세션 초기화, 저장소 재시작, 읽기 API의 부작용 여부, 예약 인증, 감시 지연, 연동 이벤트 재전송 처리와 알림 중복 방지를 검증합니다. GitHub Actions에서 같은 테스트와 배포 빌드를 실행합니다.
 
 | 구성 | 역할 |
 | --- | --- |
@@ -70,6 +76,7 @@ npm run build
 | `src/monitor.mjs` | 일정 슬롯·장애·복구 상태 관리 |
 | `src/sessions.mjs` | 익명 시연 세션과 만료 기록 정리 |
 | `src/worker.mjs` | 웹 화면, 조회 API 및 인증된 점검 진입점 |
+| `src/staging.mjs`, `src/incident-feed.mjs` | Contestly 연동 실행·알림 및 장애 시간 이력 |
 | `drizzle/` | SQLite와 Cloudflare D1에 공통 적용하는 마이그레이션 |
 | `.github/workflows/` | CI 및 방문 여부와 무관한 예약 점검 |
 

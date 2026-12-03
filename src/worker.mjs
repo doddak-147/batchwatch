@@ -6,12 +6,15 @@ import layout from '../fixtures/contestly-layout.html';
 import { createMonitor, operationsScope, UserError } from './monitor.mjs';
 import { activeSession, cookieScope, issueSession, purgeExpiredSessions, sessionCookie } from './sessions.mjs';
 import { defaultRepository, verifyScheduler } from './scheduler-auth.mjs';
+import { closeInterruptedStaging, recordStaging, stagingRepository, stagingStatus } from './staging.mjs';
+import { incidentTimeline, recentAlerts, stagingTimeline } from './incident-feed.mjs';
 
 const assetMap = new Map([
   ['/', [html, 'text/html; charset=utf-8']],
   ['/styles.css', [css, 'text/css; charset=utf-8']],
   ['/app.js', [js, 'text/javascript; charset=utf-8']],
 ]);
+export const heartbeatTimeoutMs = 30 * 60_000;
 const noStore = {
   'Content-Security-Policy': "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'",
   'X-Content-Type-Options': 'nosniff',
@@ -27,6 +30,16 @@ export function monitorFor(database, now, scope) {
   return createMonitor(database, { healthy, layout }, now, scope);
 }
 
+export function evaluateHeartbeat(checkedAt, at = Date.now()) {
+  const age = checkedAt == null ? null : Math.max(0, at - checkedAt);
+  return {
+    status: age == null ? 'waiting' : age >= heartbeatTimeoutMs ? 'stale' : 'healthy',
+    checked_at: checkedAt,
+    age_ms: age,
+    threshold_ms: heartbeatTimeoutMs,
+  };
+}
+
 export async function operationStatus(db) {
   const [settings, heartbeat, missed, successful, latest] = await Promise.all([
     db.prepare('SELECT next_due_at FROM monitor_settings WHERE scope=?').bind(operationsScope).first(),
@@ -37,7 +50,7 @@ export async function operationStatus(db) {
   ]);
   return {
     next_due_at: settings?.next_due_at ?? null, checked_at: heartbeat?.checked_at ?? null,
-    source: heartbeat?.source ?? null, missed_slots: missed.total, successful_slots: successful.total,
+    source: heartbeat?.source ?? null, heartbeat: evaluateHeartbeat(heartbeat?.checked_at ?? null), missed_slots: missed.total, successful_slots: successful.total,
     latest_success_at: latest.finished_at,
   };
 }
@@ -45,6 +58,7 @@ export async function operationStatus(db) {
 export async function runOperationsTick(db, source, now = Date.now) {
   await monitorFor(db, now).maintain();
   await purgeExpiredSessions(db, now());
+  await closeInterruptedStaging(db, now());
   await db.prepare(
     'INSERT INTO monitor_heartbeat (id, checked_at, source) VALUES (1, ?, ?) ' +
     'ON CONFLICT(id) DO UPDATE SET checked_at=excluded.checked_at, source=excluded.source WHERE excluded.checked_at>=checked_at',
@@ -98,8 +112,27 @@ export default {
         await db.prepare('SELECT scope FROM monitor_settings LIMIT 1').first();
         return json({ status: 'ok' });
       }
+      if (request.method === 'GET' && pathname === '/api/monitor/health') {
+        const heartbeat = db && await db.prepare('SELECT checked_at FROM monitor_heartbeat WHERE id=1').first();
+        const status = evaluateHeartbeat(heartbeat?.checked_at ?? null);
+        return json(status, status.status === 'healthy' ? 200 : 503);
+      }
       if (request.method === 'GET' && pathname === '/api/operations') {
         return json(await operationStatus(db));
+      }
+      if (request.method === 'GET' && pathname === '/api/staging') {
+        return json(await stagingStatus(db));
+      }
+      if (request.method === 'POST' && pathname === '/api/staging/events') {
+        const claims = await verifyScheduler(request.headers.get('Authorization'), {
+          audience: url.origin, repository: stagingRepository, workflow: 'batchwatch-staging.yml',
+        });
+        const runId = String(claims.run_id ?? '');
+        const attempt = Number(claims.run_attempt);
+        if (!/^\d{1,21}$/.test(runId) || !Number.isSafeInteger(attempt) || attempt < 1) {
+          throw new UserError(403, '워크플로 실행 ID를 확인할 수 없습니다.');
+        }
+        return json(await recordStaging(db, { runId, attempt, trigger: claims.event_name }, await jsonInput(request)));
       }
       if (request.method === 'POST' && pathname === '/api/monitor/tick') {
         await verifyScheduler(request.headers.get('Authorization'), {
@@ -111,10 +144,17 @@ export default {
       const current = cookieScope(request);
       if (request.method === 'GET' && pathname === '/api/dashboard') {
         const scope = await activeSession(db, current, Date.now());
-        const [demo, operations] = await Promise.all([monitorFor(db, Date.now, scope).dashboard(), operationStatus(db)]);
-        return json({ ...demo, operations });
+        const [demo, operations, staging] = await Promise.all([monitorFor(db, Date.now, scope).dashboard(), operationStatus(db), stagingStatus(db)]);
+        return json({ ...demo, operations, staging, alerts: recentAlerts(demo.incidents, staging.incidents) });
       }
       if (request.method === 'GET') {
+        const stagingCase = pathname.match(/^\/api\/staging\/incidents\/([a-z0-9-]+)\/timeline$/i);
+        if (stagingCase) return json(await stagingTimeline(db, stagingCase[1]));
+        const incident = pathname.match(/^\/api\/incidents\/([a-z0-9-]+)\/timeline$/i);
+        if (incident) {
+          const scope = await activeSession(db, current, Date.now());
+          return json(await incidentTimeline(db, scope, incident[1]));
+        }
         const details = pathname.match(/^\/api\/runs\/([a-z0-9-]+)$/i);
         if (details) {
           const scope = await activeSession(db, current, Date.now());

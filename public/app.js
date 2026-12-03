@@ -27,7 +27,7 @@ const runStatus = {
 const triggers = { baseline: '초기 검증', manual: '수동 실행', scheduled: '예약 실행', retry: '복구 재실행' };
 const timeFormat = new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 const dayFormat = new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', month: 'numeric', day: 'numeric' });
-const state = { dashboard: null, key: '', busy: false, sequence: 0, filter: 'all', toastTimer: null, polling: false, serverOffset: 0 };
+const state = { dashboard: null, key: '', busy: false, sequence: 0, filter: 'all', toastTimer: null, polling: false, serverOffset: 0, seenAlerts: new Set(), alertsLoaded: false };
 
 function escape(value) {
   return String(value ?? '').replace(/[&<>"']/g, (symbol) => ({
@@ -97,6 +97,13 @@ function renderMetrics(data) {
   $('operations-check').textContent = operations.checked_at
     ? source + ' · 마지막 확인 ' + dateTime(operations.checked_at) + ' KST'
     : '아직 확인 기록이 없습니다.';
+  const health = {
+    healthy: ['감시 정상', 'good'],
+    stale: ['감시 지연', 'bad'],
+    waiting: ['첫 점검 대기', 'neutral'],
+  }[operations.heartbeat.status];
+  $('heartbeat-state').textContent = health[0];
+  $('heartbeat-state').className = 'status-pill ' + health[1];
   $('operations-runs').textContent = '예약 성공 ' + count(operations.successful_slots) + ' · 시작 누락 ' + count(operations.missed_slots);
   $('active-input').textContent = modes[data.settings.input_mode];
   $('active-input').classList.toggle('is-bad', data.settings.input_mode !== 'healthy');
@@ -124,6 +131,16 @@ function detailsButton(runId) {
     : '';
 }
 
+function timelineButton(id, source = 'demo') {
+  return '<button type="button" class="button secondary compact" data-timeline="' + escape(id) +
+    '" data-source="' + source + '">시간 이력</button>';
+}
+
+function sourceLink(url) {
+  return '<a class="button secondary compact action-link" target="_blank" rel="noopener noreferrer" href="' +
+    escape(url) + '">원본 로그</a>';
+}
+
 function renderIncidents(data) {
   const pending = data.pending_demo_until
     ? '<p class="empty pending">시작 신호를 기다리는 중입니다. 유예 시간이 지나면 표시됩니다.</p>'
@@ -144,7 +161,7 @@ function renderIncidents(data) {
       (closed ? pill('해결', 'good') : pill('미해결', 'bad')) +
       '</td><td class="muted-cell row-details">' + escape(dateTime(item.opened_at) + resolution) +
       '</td><td class="muted-cell row-details">' + escape(detection) + '</td><td><div class="table-actions">' +
-      detailsButton(item.latest_run_id) + retryButton + '</div></td></tr>';
+      detailsButton(item.latest_run_id) + timelineButton(item.id) + retryButton + '</div></td></tr>';
   });
   $('incident-list').innerHTML = pending + '<table class="data-table"><thead><tr><th scope="col">장애 유형</th>' +
     '<th scope="col">상태</th><th scope="col">감지 시각 · KST</th><th scope="col">감지 지연</th><th scope="col">조치</th>' +
@@ -168,6 +185,48 @@ function renderRuns(data) {
     '</tr></thead><tbody>' + rows.join('') + '</tbody></table>';
 }
 
+function renderStaging(data) {
+  const { runs, incidents, snapshot } = data.staging;
+  const current = incidents.find((item) => item.resolved_at == null);
+  const collected = snapshot ? '마지막 정상 수집 ' + count(snapshot.unique_count) + ' · ' + dateTime(snapshot.finished_at) + ' KST' :
+    '검증을 통과한 실행을 기다리는 중입니다.';
+  $('staging-summary').textContent = collected + (current ? ' · 미해결 장애 1건' : '');
+  if (!runs.length) {
+    $('staging-list').innerHTML = '<p class="empty">Contestly에서 수집 시작 신호가 도착하면 여기에 표시됩니다.</p>';
+    return;
+  }
+  const rows = runs.map((run) => {
+    const [label, style] = runStatus[run.status];
+    const reason = run.failure_kind ? incidentNames[run.failure_kind] : '–';
+    const trigger = run.trigger === 'schedule' ? '예약' : '수동';
+    return '<tr><td class="row-name">' + trigger + ' · ' + escape(modes[run.scenario]) + '</td><td>' + pill(label, style) +
+      '</td><td class="row-details muted-cell">' + escape(dateTime(run.started_at)) +
+      '</td><td>' + count(run.raw_count) + '</td><td class="row-details muted-cell">' + escape(reason) +
+      '</td><td><div class="table-actions">' + sourceLink(run.source_url) + '</div></td></tr>';
+  });
+  $('staging-list').innerHTML = '<table class="data-table"><thead><tr><th scope="col">실행 입력</th><th scope="col">결과</th>' +
+    '<th scope="col">시작 시각 · KST</th><th scope="col">수집</th><th scope="col">실패 원인</th><th scope="col">GitHub</th>' +
+    '</tr></thead><tbody>' + rows.join('') + '</tbody></table>';
+}
+
+function alertMessage(item) {
+  const source = item.source === 'staging' ? 'Contestly 테스트' : '내 시연';
+  const transition = item.state === 'resolved' ? '복구 검증 완료' : '장애 감지';
+  return source + ' · ' + transition + ' · ' + incidentNames[item.kind];
+}
+
+function renderAlerts(data) {
+  const items = data.alerts.map((item) => {
+    const style = item.state === 'resolved' ? 'good' : 'bad';
+    const label = item.state === 'resolved' ? '복구' : '발생';
+    return '<li><div>' + pill(label, style) + '<span>' + escape(alertMessage(item)) +
+      '</span><time datetime="' + new Date(item.at).toISOString() + '">' + escape(dateTime(item.at)) +
+      '</time></div>' + timelineButton(item.incident_id, item.source) + '</li>';
+  });
+  $('alert-list').innerHTML = items.length ? '<ul class="alert-list">' + items.join('') + '</ul>' :
+    '<p class="empty">아직 기록된 알림이 없습니다.</p>';
+}
+
 function controls() {
   const mode = state.dashboard?.settings.input_mode;
   for (const id of ['scenario-submit', 'healthy-run']) $(id).disabled = !mode || state.busy;
@@ -189,6 +248,9 @@ async function refresh() {
   }
   if (current !== state.sequence) return;
   state.dashboard = data;
+  const newAlert = state.alertsLoaded ? data.alerts.find((item) => !state.seenAlerts.has(item.id)) : null;
+  for (const item of data.alerts) state.seenAlerts.add(item.id);
+  state.alertsLoaded = true;
   state.serverOffset = data.now - Date.now();
   const { now, ...content } = data;
   const key = JSON.stringify(content);
@@ -201,9 +263,16 @@ async function refresh() {
     renderSnapshot(data);
     renderIncidents(data);
     renderRuns(data);
+    renderStaging(data);
+    renderAlerts(data);
     if (actionId) document.querySelector('[' + actionAttribute + '="' + CSS.escape(actionId) + '"]')?.focus({ preventScroll: true });
   }
   controls();
+  return newAlert;
+}
+
+function announce(alert) {
+  if (alert) setNotice(alertMessage(alert), alert.state === 'opened');
 }
 
 async function perform(action) {
@@ -212,8 +281,9 @@ async function perform(action) {
   controls();
   try {
     const message = await action();
-    await refresh();
-    setNotice(message);
+    const alert = await refresh();
+    if (alert) announce(alert);
+    else setNotice(message);
   } catch (error) {
     if (error.status === 401) await refresh().catch(() => {});
     setNotice(error.message, true);
@@ -224,6 +294,7 @@ async function perform(action) {
 }
 
 async function showLog(id) {
+  $('dialog-title').textContent = '실행 상세';
   const run = state.dashboard?.runs.find((item) => item.id === id) ?? await api('/api/runs/' + encodeURIComponent(id));
   $('dialog-summary').textContent = triggers[run.trigger] + ' · ' + runStatus[run.status][0] + ' · ' +
     dateTime(run.started_at) + ' KST · ' + modes[run.input_mode];
@@ -235,6 +306,35 @@ async function showLog(id) {
   const lines = run.log.map(({ level, stage, message }) => '<li class="' + escape(level) + '"><strong>' +
     escape(stage) + '</strong><p>' + escape(message) + '</p></li>');
   $('dialog-body').innerHTML = log + (lines.length ? '<ul class="log-list">' + lines.join('') + '</ul>' : '<p>실행 결과를 기다리는 중입니다.</p>');
+  $('run-dialog').showModal();
+}
+
+const timelineTimeFormat = new Intl.DateTimeFormat('ko-KR', {
+  timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+});
+const exactTime = (time) => time == null ? '–' : dayFormat.format(time) + ' ' + timelineTimeFormat.format(time);
+
+async function showTimeline(id, source) {
+  const prefix = source === 'staging' ? '/api/staging/incidents/' : '/api/incidents/';
+  const info = await api(prefix + encodeURIComponent(id) + '/timeline');
+  const detectedIn = info.opened_at - (info.expected_at ?? info.first_started_at ?? info.opened_at);
+  $('dialog-title').textContent = '장애 시간 이력';
+  $('dialog-summary').textContent = incidentNames[info.kind] + ' · ' + (source === 'staging' ? 'Contestly 테스트' : '내 시연') + ' · KST';
+  const timeline = [
+    ['예정', info.expected_at == null ? '수동 실행' : exactTime(info.expected_at)],
+    ['최초 시작', exactTime(info.first_started_at)],
+    ['감지', exactTime(info.opened_at) + ' · ' + spanDuration(Math.max(0, detectedIn)) + ' 후'],
+    ['복구', info.resolved_at == null ? '미해결' : exactTime(info.resolved_at) + ' · 감지 후 ' + spanDuration(info.resolved_at - info.opened_at)],
+  ];
+  const rows = info.attempts.map((run) => {
+    const [label, style] = runStatus[run.status];
+    return '<li><strong>' + escape(exactTime(run.started_at)) + '</strong>' + pill(label, style) +
+      ' <span>고유 ID ' + count(run.unique_count) + ' · 중복 ' + count(run.duplicate_count) + '</span> ' +
+      (run.source_url ? sourceLink(run.source_url) : detailsButton(run.id)) + '</li>';
+  });
+  $('dialog-body').innerHTML = '<dl class="log-summary">' + timeline.map(([label, value]) =>
+    '<div><dt>' + label + '</dt><dd>' + escape(value) + '</dd></div>').join('') +
+    '</dl>' + (rows.length ? '<ul class="log-list">' + rows.join('') + '</ul>' : '<p>시작 기록이 없습니다.</p>');
   $('run-dialog').showModal();
 }
 
@@ -272,6 +372,9 @@ $('incident-filter').addEventListener('change', (event) => {
 document.addEventListener('click', (event) => {
   const button = event.target.closest('button');
   if (button?.dataset.log) showLog(button.dataset.log).catch((error) => setNotice(error.message, true));
+  if (button?.dataset.timeline) {
+    showTimeline(button.dataset.timeline, button.dataset.source).catch((error) => setNotice(error.message, true));
+  }
   if (button?.dataset.retry) {
     const id = button.dataset.retry;
     perform(async () => {
@@ -299,7 +402,7 @@ async function refreshExpiredSlot() {
   state.polling = true;
   try {
     await api('/api/demo/pulse', {});
-    await refresh();
+    announce(await refresh());
   } catch (error) {
     if (error.status === 401) await refresh().catch(() => {});
     setNotice(error.message, true);
@@ -309,5 +412,5 @@ async function refreshExpiredSlot() {
 }
 setInterval(refreshExpiredSlot, 1000);
 setInterval(() => {
-  if (!document.hidden && !state.busy && !state.polling) refresh().catch((error) => setNotice(error.message, true));
+  if (!document.hidden && !state.busy && !state.polling) refresh().then(announce).catch((error) => setNotice(error.message, true));
 }, 30000);

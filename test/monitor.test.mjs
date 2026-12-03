@@ -7,6 +7,8 @@ import { SignJWT, generateKeyPair } from 'jose';
 import { loadMigrations, openLocalDatabase } from '../src/local-db.mjs';
 import { verifyScheduler } from '../src/scheduler-auth.mjs';
 import { purgeExpiredSessions } from '../src/sessions.mjs';
+import { closeInterruptedStaging, recordStaging, stagingStatus } from '../src/staging.mjs';
+import { recentAlerts, stagingTimeline } from '../src/incident-feed.mjs';
 import { createMonitor, demoGraceMs, runTimeoutMs, scheduleGraceMs, scheduleIntervalMs } from '../src/monitor.mjs';
 
 const read = (name) => readFile(new URL('../' + name, import.meta.url), 'utf8');
@@ -193,11 +195,21 @@ test('serves the built dashboard and rejects invalid or cross-origin requests', 
   assert.match(await (await request('/')).text(), /작업 운영 현황/);
   assert.match(await (await request('/app.js')).text(), /scenario-form/);
   assert.equal((await request('/api/health')).status, 200);
+  assert.equal((await request('/api/monitor/health')).status, 503);
+  await db.prepare("INSERT INTO monitor_heartbeat VALUES (1, ?, 'github-actions')").bind(Date.now() - 31 * 60_000).run();
+  const stale = await request('/api/monitor/health');
+  assert.equal(stale.status, 503);
+  assert.equal((await stale.json()).status, 'stale');
+  await db.prepare('UPDATE monitor_heartbeat SET checked_at=? WHERE id=1').bind(Date.now()).run();
+  const healthy = await request('/api/monitor/health');
+  assert.equal(healthy.status, 200);
+  assert.equal((await healthy.json()).status, 'healthy');
   assert.equal((await request('/api/dashboard')).status, 401);
   assert.equal((await request('/api/demo/session', {
     method: 'POST', headers: { 'Content-Type': 'application/json', Origin: 'https://other.example' }, body: '{}',
   })).status, 403);
   assert.equal((await request('/api/monitor/tick', { method: 'POST' })).status, 401);
+  assert.equal((await post('/api/staging/events', { phase: 'start' })).status, 401);
   const session = await post('/api/demo/session');
   assert.match(session.headers.get('Set-Cookie'), /HttpOnly; SameSite=Lax; Secure/);
   assert.equal((await post('/api/demo', { mode: 'invalid' })).status, 400);
@@ -263,4 +275,76 @@ test('permits only signed scheduler claims for this workflow, origin and event',
     await assert.rejects(verifyScheduler('Bearer ' + token, config), (error) => error.status === 403);
   }
   await assert.rejects(verifyScheduler('Bearer ' + valid, { ...config, audience: 'https://elsewhere.example' }), (error) => error.status === 403);
+});
+test('links actual staging attempts to one incident and emits just one open and recovery alert', async (context) => {
+  const { db, time } = await testMonitor(context);
+  const identity = (runId) => ({ runId, attempt: 1, trigger: 'workflow_dispatch' });
+  const at = time();
+  const complete = { phase: 'complete', raw_count: 6, unique_count: 6 };
+  await assert.rejects(recordStaging(db, identity('11'), complete, at), (error) => error.status === 409);
+  await recordStaging(db, identity('10'), { phase: 'start', scenario: 'healthy' }, at);
+  await recordStaging(db, identity('10'), complete, at + 5);
+  await recordStaging(db, identity('11'), { phase: 'start', scenario: 'layout' }, at + 10);
+  const low = { phase: 'complete', raw_count: 0, unique_count: 0 };
+  await recordStaging(db, identity('11'), low, at + 15);
+  await recordStaging(db, identity('11'), low, at + 20);
+  await recordStaging(db, identity('12'), { phase: 'start', scenario: 'duplicate' }, at + 30);
+  await recordStaging(db, identity('12'), { phase: 'complete', raw_count: 7, unique_count: 6 }, at + 40);
+  const blocked = await stagingStatus(db);
+  assert.equal(blocked.snapshot.id, '10-1');
+  assert.equal(blocked.incidents.length, 1);
+  assert.equal(blocked.incidents[0].latest_run_id, '12-1');
+  assert.deepEqual(recentAlerts([], blocked.incidents).map((alert) => alert.state), ['opened']);
+  assert.match(blocked.runs[0].source_url, /contest-project\/actions\/runs\/12\/attempts\/1$/);
+
+  await recordStaging(db, identity('13'), { phase: 'start', scenario: 'healthy' }, at + 50);
+  const resolution = await recordStaging(db, identity('13'), complete, at + 55);
+  assert.equal(resolution.duplicate_count, 0);
+  const recovered = await stagingStatus(db);
+  assert.equal(recovered.snapshot.id, '13-1');
+  assert.deepEqual(recentAlerts([], recovered.incidents).map((alert) => alert.state), ['resolved', 'opened']);
+  const timeline = await stagingTimeline(db, recovered.incidents[0].id);
+  assert.deepEqual(timeline.attempts.map((run) => run.run_id), ['13', '12', '11']);
+  assert.equal(timeline.opened_at, at + 15);
+  assert.equal(timeline.resolved_at, at + 55);
+});
+
+test('records scheduled staging completion timeout with the expected slot and rejects a conflicting replay', async (context) => {
+  const { db, time } = await testMonitor(context);
+  const identity = { runId: '21', attempt: 2, trigger: 'schedule' };
+  const at = time();
+  const run = await recordStaging(db, identity, { phase: 'start', scenario: 'healthy' }, at);
+  assert.equal(new Date(run.expected_at).getUTCMinutes(), 12);
+  await closeInterruptedStaging(db, at + 5 * 60_000);
+  const staging = await stagingStatus(db);
+  assert.equal(staging.runs[0].failure_kind, 'timeout');
+  assert.equal(staging.incidents[0].opened_at, at + 5 * 60_000);
+  await assert.rejects(
+    recordStaging(db, identity, { phase: 'complete', raw_count: 6, unique_count: 6 }, at + 5 * 60_000 + 1),
+    (error) => error.status === 409,
+  );
+});
+
+test('serves a private demo timeline and emits stable event IDs across repeat failures', async (context) => {
+  const { db } = await testMonitor(context);
+  const a = browserRequest(db);
+  const b = browserRequest(db);
+  await a.post('/api/demo/session');
+  await b.post('/api/demo/session');
+  await a.post('/api/demo', { mode: 'layout' });
+  const first = await a.dashboard();
+  const incident = first.incidents[0].id;
+  const timelinePath = '/api/incidents/' + incident + '/timeline';
+  assert.equal((await b.request(timelinePath)).status, 404);
+  await a.post('/api/incidents/' + incident + '/retry');
+  const repeated = await a.dashboard();
+  assert.deepEqual(repeated.alerts, first.alerts);
+  await a.post('/api/input/restore');
+  await a.post('/api/incidents/' + incident + '/retry');
+  const done = await a.dashboard();
+  assert.deepEqual(done.alerts.map((alert) => alert.state), ['resolved', 'opened']);
+  const history = await (await a.request(timelinePath)).json();
+  assert.equal(history.expected_at, null);
+  assert.ok(history.resolved_at >= history.opened_at);
+  assert.deepEqual(history.attempts.map((run) => run.status), ['succeeded', 'failed', 'failed']);
 });
