@@ -145,8 +145,12 @@ export default {
       const db = env.DB;
       const { pathname } = url;
       if (request.method === 'POST' && pathname === '/mcp') {
+        const caller = {
+          id: request.headers.get('oai-authenticated-user-id'),
+          email: request.headers.get('oai-authenticated-user-email'),
+        };
         return json(await siteScheduler(
-          await jsonInput(request), request.headers.get('oai-authenticated-user-id'), env.BATCHWATCH_SCHEDULER_OWNER_ID,
+          await jsonInput(request), caller, env.BATCHWATCH_SCHEDULER_OWNER_EMAIL,
           () => operationStatus(db), () => runOperationsTick(db, 'fallback', Date.now, { trigger: 'fallback' }),
         ));
       }

@@ -81,7 +81,7 @@ npm run test:e2e
 
 자동 테스트는 정상 데이터 보존, 실패·복구, 동시 실행, 예약 누락 수집, 방문자 격리, 저장소 재시작, 예약 인증, 재시도 횟수 제한과 예약 집계를 검증합니다. Chromium으로 실행하는 브라우저 테스트는 실제 시연 화면에서 데이터 품질 장애의 수동 복구, 브라우저 간 격리, HTTP 503의 자동 복구를 검증합니다. GitHub Actions에서 두 테스트와 배포 빌드를 실행합니다.
 
-Sites에 배포할 때 보조 예약 도구의 `status`로 호출자의 사이트 범위 ID를 확인해 서버 환경 변수 `BATCHWATCH_SCHEDULER_OWNER_ID`에 지정합니다. 배포를 갱신한 뒤 그 소유자에게 연결된 예약 작업이 `batchwatch_scheduled_check`의 `run` 모드를 호출합니다. 이미 인증된 소유자만 실행할 수 있으며 `status`는 점검 기록을 변경하지 않습니다.
+Sites에 배포할 때 프로젝트 소유자의 계정 이메일을 서버 암호화 환경 변수 `BATCHWATCH_SCHEDULER_OWNER_EMAIL`에 지정합니다. 배포를 갱신한 뒤 그 소유자에게 연결된 예약 작업이 `batchwatch_scheduled_check`의 `run` 모드를 호출합니다. Sites가 인증한 계정 이메일을 확인하며 `status`는 점검 기록을 변경하지 않습니다.
 
 | 구성 | 역할 |
 | --- | --- |

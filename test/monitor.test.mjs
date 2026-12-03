@@ -223,17 +223,20 @@ test('uses the backup scheduler for missed slots and does not repeat work the pr
 
 test('permits the backup scheduler mutation for the configured Sites principal only', async (context) => {
   const { db } = await testMonitor(context);
-  const owner = 'allowed-owner';
-  const call = (mode, identity) => httpWorker.fetch(new Request('https://batchwatch.example/mcp', {
+  const owner = 'owner@example.test';
+  const call = (mode, email) => httpWorker.fetch(new Request('https://batchwatch.example/mcp', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...(identity ? { 'oai-authenticated-user-id': identity } : {}) },
+    headers: {
+      'Content-Type': 'application/json',
+      ...(email ? { 'oai-authenticated-user-id': 'site-user', 'oai-authenticated-user-email': email } : {}),
+    },
     body: JSON.stringify({
       jsonrpc: '2.0', id: 1, method: 'tools/call',
       params: { name: 'batchwatch_scheduled_check', arguments: { mode } },
     }),
-  }), { DB: db, BATCHWATCH_SCHEDULER_OWNER_ID: owner }).then((response) => response.json());
-  for (const identity of [null, 'other-visitor']) {
-    assert.equal((await call('run', identity)).result.isError, true);
+  }), { DB: db, BATCHWATCH_SCHEDULER_OWNER_EMAIL: owner }).then((response) => response.json());
+  for (const email of [null, 'visitor@example.test']) {
+    assert.equal((await call('run', email)).result.isError, true);
   }
   assert.equal(JSON.parse((await call('status', owner)).result.content[0].text).status, 'ready');
   assert.equal(await db.prepare('SELECT * FROM monitor_fallback_heartbeat').first(), null);
