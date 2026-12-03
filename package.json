@@ -3,13 +3,20 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=24" },
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "start": "node scripts/dev.mjs",
     "test": "node --test",
     "build": "node scripts/build.mjs"
   },
-  "dependencies": { "cheerio": "1.2.0" },
-  "devDependencies": { "esbuild": "0.28.2" }
+  "dependencies": {
+    "cheerio": "1.2.0",
+    "jose": "6.2.19"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
 }

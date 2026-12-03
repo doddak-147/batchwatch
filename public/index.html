@@ -32,16 +32,16 @@
     <main id="main">
       <div class="topbar">
         <span class="topbar-label">Contestly 테스트 수집</span>
-        <span class="environment"><i aria-hidden="true"></i>테스트 환경</span>
+        <span class="environment"><i aria-hidden="true"></i>독립 시연 세션</span>
       </div>
       <div class="content">
         <section id="overview" aria-labelledby="page-title">
           <header class="page-heading">
             <div>
               <h1 id="page-title">작업 운영 현황</h1>
-              <p>수집 작업의 장애를 감지하고 재실행 결과를 검증합니다.</p>
+              <p>내 시연 세션에서 수집 장애를 재현하고 복구 결과를 확인하세요.</p>
             </div>
-            <button type="button" class="button secondary refresh" id="refresh"><span aria-hidden="true">↻</span> 새로고침</button>
+            <div class="heading-actions"><button type="button" class="button secondary refresh" id="refresh"><span aria-hidden="true">↻</span> 새로고침</button><button type="button" class="button secondary" id="reset" disabled>시연 초기화</button></div>
           </header>
 
           <div class="metrics" aria-label="작업 상태 요약">
@@ -55,10 +55,15 @@
               <p>최근 실행</p><p class="metric-value metric-word" id="last-status">–</p><p class="metric-sub" id="last-time">실행 상태</p>
             </article>
             <article class="metric">
-              <p>다음 예정</p><p class="metric-value" id="next-time">–</p><p class="metric-sub" id="next-day">15분 간격 · KST</p>
+              <p>다음 예약 수집</p><p class="metric-value" id="next-time">–</p><p class="metric-sub" id="next-day">공용 예약 감시 · KST</p>
             </article>
           </div>
 
+          <section class="operations-strip" aria-label="백그라운드 예약 감시">
+            <strong>백그라운드 예약 감시</strong>
+            <span id="operations-check">점검 기록 확인 중</span>
+            <span id="operations-runs"></span>
+          </section>
           <div class="two-columns">
             <section class="card simulation-card" aria-labelledby="simulation-title">
               <div class="card-heading">
@@ -126,7 +131,7 @@
           </div>
           <div id="run-list"><div class="empty">실행 이력을 불러오는 중입니다.</div></div>
         </section>
-        <footer class="footer"><span>BatchWatch</span><a href="/api/health">API 상태 확인</a></footer>
+        <footer class="footer"><span>시연 기록은 브라우저별로 저장되며 2시간 후 만료됩니다.</span><a href="/api/health">API 상태 확인</a></footer>
       </div>
     </main>
   </div>

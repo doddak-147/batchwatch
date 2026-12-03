@@ -27,7 +27,7 @@ const runStatus = {
 const triggers = { baseline: '초기 검증', manual: '수동 실행', scheduled: '예약 실행', retry: '복구 재실행' };
 const timeFormat = new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 const dayFormat = new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', month: 'numeric', day: 'numeric' });
-const state = { dashboard: null, key: '', busy: false, sequence: 0, filter: 'all', toastTimer: null };
+const state = { dashboard: null, key: '', busy: false, sequence: 0, filter: 'all', toastTimer: null, polling: false, serverOffset: 0 };
 
 function escape(value) {
   return String(value ?? '').replace(/[&<>"']/g, (symbol) => ({
@@ -68,7 +68,11 @@ async function api(path, body) {
     body: JSON.stringify(body),
   });
   const result = await response.json();
-  if (!response.ok) throw new Error(result.error ?? '작업을 완료하지 못했습니다.');
+  if (!response.ok) {
+    const error = new Error(result.error ?? '작업을 완료하지 못했습니다.');
+    error.status = response.status;
+    throw error;
+  }
   return result;
 }
 
@@ -85,8 +89,15 @@ function renderMetrics(data) {
   $('last-status').classList.toggle('is-bad', last?.status === 'failed');
   $('last-status').classList.toggle('is-good', last?.status === 'succeeded');
   $('last-time').textContent = last ? dateTime(last.started_at) + ' · ' + triggers[last.trigger] : '실행 대기';
-  $('next-time').textContent = timeFormat.format(data.settings.next_due_at);
-  $('next-day').textContent = dayFormat.format(data.settings.next_due_at) + ' · 15분 간격 · KST';
+  const { operations } = data;
+  const next = operations.next_due_at;
+  $('next-time').textContent = next ? timeFormat.format(next) : '–';
+  $('next-day').textContent = next ? dayFormat.format(next) + ' · 15분 간격 · KST' : '예약 감시 준비 중';
+  const source = operations.source === 'github-actions' ? 'GitHub Actions' : '로컬 서버';
+  $('operations-check').textContent = operations.checked_at
+    ? source + ' · 마지막 확인 ' + dateTime(operations.checked_at) + ' KST'
+    : '아직 확인 기록이 없습니다.';
+  $('operations-runs').textContent = '예약 성공 ' + count(operations.successful_slots) + ' · 시작 누락 ' + count(operations.missed_slots);
   $('active-input').textContent = modes[data.settings.input_mode];
   $('active-input').classList.toggle('is-bad', data.settings.input_mode !== 'healthy');
 }
@@ -162,14 +173,23 @@ function controls() {
   for (const id of ['scenario-submit', 'healthy-run']) $(id).disabled = !mode || state.busy;
   $('restore-input').disabled = !mode || mode === 'healthy' || state.busy;
   $('refresh').disabled = state.busy;
+  $('reset').disabled = !mode || state.busy;
   for (const button of document.querySelectorAll('button[data-retry]')) button.disabled = state.busy;
 }
 
 async function refresh() {
   const current = ++state.sequence;
-  const data = await api('/api/dashboard');
+  let data;
+  try {
+    data = await api('/api/dashboard');
+  } catch (error) {
+    if (error.status !== 401) throw error;
+    await api('/api/demo/session', {});
+    data = await api('/api/dashboard');
+  }
   if (current !== state.sequence) return;
   state.dashboard = data;
+  state.serverOffset = data.now - Date.now();
   const { now, ...content } = data;
   const key = JSON.stringify(content);
   if (key !== state.key) {
@@ -195,6 +215,7 @@ async function perform(action) {
     await refresh();
     setNotice(message);
   } catch (error) {
+    if (error.status === 401) await refresh().catch(() => {});
     setNotice(error.message, true);
   } finally {
     state.busy = false;
@@ -237,6 +258,12 @@ $('restore-input').addEventListener('click', () => perform(async () => {
   return '정상 HTML을 복원했습니다. 장애 기록에서 재실행하세요.';
 }));
 $('refresh').addEventListener('click', () => perform(async () => '최신 작업 상태를 불러왔습니다.'));
+$('reset').addEventListener('click', () => perform(async () => {
+  await api('/api/demo/reset', {});
+  state.filter = 'all';
+  $('incident-filter').value = 'all';
+  return '새 시연 세션을 시작했습니다.';
+}));
 $('incident-filter').addEventListener('change', (event) => {
   state.filter = event.target.value;
   if (state.dashboard) renderIncidents(state.dashboard);
@@ -266,6 +293,21 @@ function selectNavigation() {
 window.addEventListener('hashchange', selectNavigation);
 selectNavigation();
 refresh().catch((error) => setNotice(error.message, true));
+async function refreshExpiredSlot() {
+  const deadline = state.dashboard?.pending_demo_until;
+  if (!deadline || Date.now() + state.serverOffset < deadline || state.polling || state.busy || document.hidden) return;
+  state.polling = true;
+  try {
+    await api('/api/demo/pulse', {});
+    await refresh();
+  } catch (error) {
+    if (error.status === 401) await refresh().catch(() => {});
+    setNotice(error.message, true);
+  } finally {
+    state.polling = false;
+  }
+}
+setInterval(refreshExpiredSlot, 1000);
 setInterval(() => {
-  if (!document.hidden && !state.busy) refresh().catch((error) => setNotice(error.message, true));
-}, 2000);
+  if (!document.hidden && !state.busy && !state.polling) refresh().catch((error) => setNotice(error.message, true));
+}, 30000);

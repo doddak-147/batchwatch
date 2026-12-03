@@ -3,11 +3,14 @@ import { readFile, mkdtemp, rm, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { before, test } from 'node:test';
-import { openLocalDatabase } from '../src/local-db.mjs';
+import { SignJWT, generateKeyPair } from 'jose';
+import { loadMigrations, openLocalDatabase } from '../src/local-db.mjs';
+import { verifyScheduler } from '../src/scheduler-auth.mjs';
+import { purgeExpiredSessions } from '../src/sessions.mjs';
 import { createMonitor, demoGraceMs, runTimeoutMs, scheduleGraceMs, scheduleIntervalMs } from '../src/monitor.mjs';
 
 const read = (name) => readFile(new URL('../' + name, import.meta.url), 'utf8');
-const schema = await read('drizzle/0000_batchwatch.sql');
+const schema = await loadMigrations();
 const sources = { healthy: await read('fixtures/contestly.html'), layout: await read('fixtures/contestly-layout.html') };
 let httpWorker;
 
@@ -16,15 +19,17 @@ before(async () => {
   httpWorker = (await import('../dist/server/index.js')).default;
 });
 
-function testMonitor(context) {
+async function testMonitor(context) {
   let at = 1_800_000_000_000;
   const db = openLocalDatabase(':memory:', schema);
   context.after(() => db.close());
-  return { db, monitor: createMonitor(db, sources, () => at), advance: (ms) => { at += ms; }, time: () => at };
+  const monitor = createMonitor(db, sources, () => at);
+  await monitor.ensureStarted();
+  return { db, monitor, advance: (ms) => { at += ms; }, time: () => at };
 }
 
 test('preserves the last verified data when the listing structure changes', async (context) => {
-  const { monitor } = testMonitor(context);
+  const { monitor } = await testMonitor(context);
   const initial = await monitor.dashboard();
   assert.equal(initial.snapshot.unique_count, 6);
   assert.equal(initial.snapshot.records.length, 6);
@@ -39,7 +44,7 @@ test('preserves the last verified data when the listing structure changes', asyn
 });
 
 test('opens a single incident, keeps it during a failed retry and closes it after recovery', async (context) => {
-  const { monitor, advance } = testMonitor(context);
+  const { monitor, advance } = await testMonitor(context);
   await monitor.runScenario('layout');
   const [incident] = (await monitor.dashboard()).incidents;
   advance(1);
@@ -65,7 +70,7 @@ test('opens a single incident, keeps it during a failed retry and closes it afte
 });
 
 test('records failed responses and duplicate IDs while retaining the snapshot', async (context) => {
-  const { monitor } = testMonitor(context);
+  const { monitor } = await testMonitor(context);
   const initial = await monitor.dashboard();
   const response = await monitor.runScenario('error');
   const duplicate = await monitor.runScenario('duplicate');
@@ -81,7 +86,7 @@ test('records failed responses and duplicate IDs while retaining the snapshot', 
 });
 
 test('detects a missing signal once after the grace period and links a recovery run', async (context) => {
-  const { monitor, advance, time } = testMonitor(context);
+  const { monitor, advance, time } = await testMonitor(context);
   await monitor.runScenario('missing');
   assert.equal((await monitor.dashboard()).pending_demo_until, time() + demoGraceMs);
   advance(demoGraceMs - 1);
@@ -100,21 +105,23 @@ test('detects a missing signal once after the grace period and links a recovery 
 });
 
 test('claims a scheduled task once during concurrent checks and reports late slots', async (context) => {
-  const { monitor, advance } = testMonitor(context);
+  const { monitor, advance, time } = await testMonitor(context);
   const initial = await monitor.dashboard();
-  advance(scheduleIntervalMs);
+  advance(initial.settings.next_due_at - time());
   await Promise.all([monitor.maintain(), monitor.maintain()]);
   const ran = await monitor.dashboard();
   assert.equal(ran.runs.filter((run) => run.trigger === 'scheduled').length, 1);
   assert.equal(ran.settings.next_due_at, initial.settings.next_due_at + scheduleIntervalMs);
-  advance(scheduleIntervalMs + scheduleGraceMs + 16);
+  advance(scheduleIntervalMs * 4 + scheduleGraceMs + 16);
+  await Promise.all([monitor.maintain(), monitor.maintain()]);
   const delayed = await monitor.dashboard();
-  assert.equal(delayed.incidents[0].kind, 'missing');
-  assert.equal(delayed.incidents[0].detected_after_ms, 16);
+  const missed = delayed.incidents.filter((item) => item.kind === 'missing');
+  assert.equal(missed.length, 4);
+  assert.ok(missed.some((item) => item.detected_after_ms === 16));
 });
 
 test('allows only one concurrent retry that resolves the same incident', async (context) => {
-  const { monitor } = testMonitor(context);
+  const { monitor } = await testMonitor(context);
   await monitor.runScenario('error');
   const [incident] = (await monitor.dashboard()).incidents;
   await monitor.restoreInput();
@@ -125,12 +132,13 @@ test('allows only one concurrent retry that resolves the same incident', async (
 });
 
 test('reports an unfinished run when its execution timeout is reached', async (context) => {
-  const { monitor, db, time, advance } = testMonitor(context);
+  const { monitor, db, time, advance } = await testMonitor(context);
   await monitor.dashboard();
   await db.prepare(
     "INSERT INTO runs (id,trigger,input_mode,status,started_at) VALUES ('unfinished','manual','healthy','running',?)",
   ).bind(time()).run();
   advance(runTimeoutMs);
+  await monitor.maintain();
   const state = await monitor.dashboard();
   assert.equal(state.incidents[0].kind, 'timeout');
   assert.equal(state.runs[0].status, 'failed');
@@ -159,21 +167,100 @@ test('retains records and logs after reopening the SQLite file', async (context)
   }
 });
 
+
+function browserRequest(db) {
+  let cookie;
+  const request = async (path, options = {}) => {
+    const headers = new Headers(options.headers);
+    if (cookie) headers.set('Cookie', cookie);
+    const response = await httpWorker.fetch(new Request('https://batchwatch.example' + path, { ...options, headers }), { DB: db });
+    if (response.headers.has('Set-Cookie')) cookie = response.headers.get('Set-Cookie').split(';')[0];
+    return response;
+  };
+  return {
+    request,
+    post: (path, content = {}) => request(path, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Origin: 'https://batchwatch.example' }, body: JSON.stringify(content),
+    }),
+    dashboard: async () => (await request('/api/dashboard')).json(),
+    getCookie: () => cookie,
+  };
+}
+
 test('serves the built dashboard and rejects invalid or cross-origin requests', async (context) => {
-  const { db } = testMonitor(context);
-  const request = (path, options) => httpWorker.fetch(new Request('https://batchwatch.example' + path, options), { DB: db });
-  const post = (mode, origin = 'https://batchwatch.example') => ({
-    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin }, body: JSON.stringify({ mode }),
-  });
+  const { db } = await testMonitor(context);
+  const { request, post, dashboard } = browserRequest(db);
   assert.match(await (await request('/')).text(), /작업 운영 현황/);
   assert.match(await (await request('/app.js')).text(), /scenario-form/);
   assert.equal((await request('/api/health')).status, 200);
-  assert.equal((await request('/api/demo', post('healthy', 'https://other.example'))).status, 403);
-  assert.equal((await request('/api/demo', post('invalid'))).status, 400);
-  const run = await request('/api/demo', post('layout'));
+  assert.equal((await request('/api/dashboard')).status, 401);
+  assert.equal((await request('/api/demo/session', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: 'https://other.example' }, body: '{}',
+  })).status, 403);
+  assert.equal((await request('/api/monitor/tick', { method: 'POST' })).status, 401);
+  const session = await post('/api/demo/session');
+  assert.match(session.headers.get('Set-Cookie'), /HttpOnly; SameSite=Lax; Secure/);
+  assert.equal((await post('/api/demo', { mode: 'invalid' })).status, 400);
+  const run = await post('/api/demo', { mode: 'layout' });
   assert.equal(run.status, 201);
   const { run_id } = await run.json();
   assert.equal((await (await request('/api/runs/' + run_id)).json()).raw_count, 0);
   assert.equal((await request('/api/runs/unknown')).status, 404);
-  assert.equal((await (await request('/api/dashboard')).json()).open_count, 1);
+  assert.equal((await dashboard()).open_count, 1);
+});
+
+test('isolates visitor writes and logs and resets only the calling browser', async (context) => {
+  const { db } = await testMonitor(context);
+  const first = browserRequest(db);
+  const other = browserRequest(db);
+  await Promise.all([first.post('/api/demo/session'), other.post('/api/demo/session')]);
+  const { run_id } = await (await first.post('/api/demo', { mode: 'layout' })).json();
+  const a = await first.dashboard();
+  assert.equal(a.open_count, 1);
+  assert.equal((await other.dashboard()).settings.input_mode, 'healthy');
+  assert.equal((await other.request('/api/runs/' + run_id)).status, 404);
+  assert.equal((await other.post('/api/incidents/' + a.incidents[0].id + '/retry')).status, 404);
+  await other.post('/api/demo', { mode: 'error' });
+  const oldCookie = first.getCookie();
+  await first.post('/api/demo/reset');
+  assert.notEqual(first.getCookie(), oldCookie);
+  assert.equal((await first.dashboard()).open_count, 0);
+  assert.equal((await first.request('/api/runs/' + run_id)).status, 404);
+  assert.equal((await other.dashboard()).open_count, 1);
+  const rejected = await httpWorker.fetch(new Request('https://batchwatch.example/api/dashboard', { headers: { Cookie: oldCookie } }), { DB: db });
+  assert.equal(rejected.status, 401);
+  await purgeExpiredSessions(db, Date.now());
+  assert.equal(await db.prepare('SELECT id FROM runs WHERE id=?').bind(run_id).first(), null);
+  assert.equal((await other.dashboard()).open_count, 1);
+});
+
+test('keeps dashboard GET read-only after a test slot passes its deadline', async (context) => {
+  const { db } = await testMonitor(context);
+  const visitor = browserRequest(db);
+  await visitor.post('/api/demo/session');
+  await visitor.post('/api/demo', { mode: 'missing' });
+  await db.prepare("UPDATE schedule_slots SET deadline_at=0 WHERE kind='demo'").bind().run();
+  assert.equal((await visitor.dashboard()).open_count, 0);
+  await visitor.post('/api/demo/pulse');
+  assert.equal((await visitor.dashboard()).open_count, 1);
+});
+
+test('permits only signed scheduler claims for this workflow, origin and event', async () => {
+  const { publicKey, privateKey } = await generateKeyPair('RS256');
+  const repository = 'owner/batchwatch';
+  const audience = 'https://batchwatch.example';
+  const signing = (claims = {}) => new SignJWT({
+    repository, ref: 'refs/heads/main', workflow_ref: repository + '/.github/workflows/scheduled-monitor.yml@refs/heads/main',
+    event_name: 'schedule', ...claims,
+  }).setProtectedHeader({ alg: 'RS256' }).setIssuer('https://token.actions.githubusercontent.com')
+    .setAudience(audience).setIssuedAt().setNotBefore('0 seconds ago').setExpirationTime('5 minutes').sign(privateKey);
+  const config = { audience, repository, keys: publicKey };
+  await verifyScheduler('Bearer ' + await signing(), config);
+  const unauthorizedEvent = await signing({ event_name: 'pull_request' });
+  const unauthorizedWorkflow = await signing({ workflow_ref: repository + '/.github/workflows/ci.yml@refs/heads/main' });
+  const valid = await signing();
+  for (const token of [unauthorizedEvent, unauthorizedWorkflow, valid.slice(0, -8) + 'invalid1']) {
+    await assert.rejects(verifyScheduler('Bearer ' + token, config), (error) => error.status === 403);
+  }
+  await assert.rejects(verifyScheduler('Bearer ' + valid, { ...config, audience: 'https://elsewhere.example' }), (error) => error.status === 403);
 });

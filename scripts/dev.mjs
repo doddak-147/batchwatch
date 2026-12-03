@@ -1,23 +1,21 @@
-import { mkdir, readFile } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openLocalDatabase } from '../src/local-db.mjs';
+import { loadMigrations, openLocalDatabase } from '../src/local-db.mjs';
 
 await import('./build.mjs');
-const { default: worker, monitorFor } = await import('../dist/server/index.js');
+const { default: worker, runOperationsTick } = await import('../dist/server/index.js');
 const root = fileURLToPath(new URL('../', import.meta.url));
 const path = resolve(root, process.env.BATCHWATCH_DB ?? '.batchwatch/monitor.sqlite');
 const port = Number(process.env.BATCHWATCH_PORT ?? 4280);
 await mkdir(dirname(path), { recursive: true });
-const schema = await readFile(new URL('../drizzle/0000_batchwatch.sql', import.meta.url), 'utf8');
-const database = openLocalDatabase(path, schema);
+const database = openLocalDatabase(path, await loadMigrations());
 const env = { DB: database };
-const monitor = monitorFor(database);
-await monitor.maintain();
+await runOperationsTick(database, 'local');
 
 const timer = setInterval(() => {
-  monitor.maintain().catch((error) => console.error('Schedule check failed:', error));
+  runOperationsTick(database, 'local').catch((error) => console.error('Schedule check failed:', error));
 }, 2000);
 timer.unref();
 
