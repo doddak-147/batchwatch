@@ -7,6 +7,12 @@ const tool = {
     required: ['mode'],
     additionalProperties: false,
   },
+  annotations: {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
 };
 
 export async function siteScheduler(input, caller, ownerEmail, operations, tick) {
