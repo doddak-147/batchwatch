@@ -26,6 +26,13 @@ export const stagingJobs = {
     offset: 0,
     grace: 60 * minuteMs,
   },
+  'contestly-server': {
+    title: 'Contestly 운영 DB 수집',
+    interval: dayMs,
+    offset: 0,
+    grace: 45 * minuteMs,
+    systemd: true,
+  },
 };
 
 export const stagingEventJobs = {
@@ -35,5 +42,12 @@ export const stagingEventJobs = {
 };
 
 export function stagingRunUrl(job, runId, attempt) {
+  if (stagingJobs[job].systemd) {
+    return 'https://batchwatch-doyoon.dle7908.chatgpt.site/api/operations/collection-runs/' + runId;
+  }
   return 'https://github.com/' + stagingJobs[job].repository + '/actions/runs/' + runId + '/attempts/' + attempt;
+}
+
+export function isContestlyProduction(job) {
+  return job === 'contestly-production' || job === 'contestly-server';
 }

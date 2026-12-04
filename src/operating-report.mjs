@@ -52,7 +52,7 @@ export function summarizeSchedule({ recoveries, ...range }) {
 async function reportJobs(db, until) {
   const since = until - days * dayMs;
   const [
-    baseline, timing, internalRuns, internalIncidents, externalRuns, externalIncidents, activation,
+    baseline, timing, internalRuns, internalIncidents, externalRuns, externalIncidents, activation, systemd,
   ] = await Promise.all([
     db.prepare('SELECT started_at FROM monitor_report_settings WHERE id=1').first(),
     db.prepare('SELECT next_due_at FROM monitor_settings WHERE scope=?').bind(operationsScope).first(),
@@ -62,8 +62,8 @@ async function reportJobs(db, until) {
       "LEFT JOIN runs root ON root.id=i.origin_run_id OR (i.origin_run_id IS NULL AND root.slot_id=i.slot_id) " +
       "JOIN schedule_slots s ON s.id=COALESCE(r.slot_id,root.slot_id) " +
       "WHERE r.scope=? AND s.kind='timer' AND (" +
-      "(r.trigger='scheduled' AND r.monitor_trigger IN ('schedule','timer','fallback','local')) OR " +
-      "(r.auto_retry_number IS NOT NULL AND root.trigger='scheduled' AND root.monitor_trigger IN ('schedule','timer','fallback','local'))) " +
+      "(r.trigger='scheduled' AND r.monitor_trigger IN ('schedule','timer','systemd','fallback','local')) OR " +
+      "(r.auto_retry_number IS NOT NULL AND root.trigger='scheduled' AND root.monitor_trigger IN ('schedule','timer','systemd','fallback','local'))) " +
       "AND s.scheduled_at BETWEEN ? AND ? ORDER BY r.started_at, r.id",
     ).bind(operationsScope, since, until).all(),
     db.prepare(
@@ -80,8 +80,10 @@ async function reportJobs(db, until) {
       'WHERE expected_at IS NOT NULL AND resolved_at BETWEEN ? AND ? ORDER BY resolved_at DESC, id',
     ).bind(since, until).all(),
     db.prepare('SELECT job, MIN(COALESCE(expected_at, started_at)) AS began FROM staging_runs GROUP BY job').all(),
+    db.prepare('SELECT collection_enabled_at FROM monitor_systemd_heartbeat WHERE id=1').first(),
   ]);
   const started = Object.fromEntries(activation.results.map((row) => [row.job, row.began]));
+  const serverStart = systemd?.collection_enabled_at;
   const offset = (timing?.next_due_at ?? 0) % scheduleIntervalMs;
   const firstInternalSlot = baseline
     ? (Math.floor((baseline.started_at - offset) / scheduleIntervalMs) + 1) * scheduleIntervalMs + offset
@@ -93,7 +95,8 @@ async function reportJobs(db, until) {
       enabledAt: firstInternalSlot, executions: internalRuns.results, recoveries: internalIncidents.results,
     },
     ...Object.entries(stagingJobs).map(([key, policy]) => ({
-      key, title: policy.title, policy, enabledAt: started[key] ?? null,
+      key, title: policy.title, policy, enabledAt: policy.systemd && serverStart != null
+        ? Math.min(started[key] ?? serverStart, serverStart) : started[key] ?? null,
       executions: externalRuns.results.filter((row) => row.job === key).map(({ job, run_id, attempt, ...run }) => ({
         ...run, attempt, source_url: stagingRunUrl(job, run_id, attempt),
       })),

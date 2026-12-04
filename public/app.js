@@ -36,11 +36,12 @@ const retryReasons = { http_503: '원본의 HTTP 503 응답', connection: '일�
 const retryLabel = (run) => run.auto_retry_number ? '자동 재시도 ' + run.auto_retry_number + '회차' : triggers[run.trigger];
 const timeFormat = new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 const dayFormat = new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', month: 'numeric', day: 'numeric' });
-const jobNames = { 'contestly-production': 'Contestly 운영 수집', contestly: 'Contestly 테스트 수집', backup: 'SQLite 백업 복원' };
+const jobNames = { 'contestly-server': 'Contestly 운영 DB 수집', 'contestly-production': 'Contestly 운영 수집', contestly: 'Contestly 테스트 수집', backup: 'SQLite 백업 복원' };
+const isContestlyProduction = (job) => ['contestly-server', 'contestly-production'].includes(job);
 const sourceNames = { thinkcontest: '씽굿', wevity: '위비티', contestkorea: '콘테스트코리아' };
 const sourceStates = { success: '새 데이터 수집', cached: '기존 캐시 사용', unavailable: '수집 및 캐시 없음' };
 const slotStates = { on_time: ['정시 완료', 'good'], late: ['지연 완료', 'warning'], pending: ['판정 대기', 'neutral'], failed: ['실패', 'bad'], missed: ['시작 누락', 'bad'] };
-const schedulerNames = { schedule: 'GitHub 정기 예약', timer: '5분 타이머', fallback: '보조 예약', local: '로컬 예약' };
+const schedulerNames = { schedule: 'GitHub 정기 예약', systemd: 'Ubuntu 5분 타이머', timer: 'Windows 5분 타이머', fallback: '보조 예약', local: '로컬 예약' };
 const state = { stagingFilter: 'all', reportKey: '', dashboard: null, key: '', busy: false, sequence: 0, filter: 'all', toastTimer: null, polling: false, serverOffset: 0, seenAlerts: new Set(), alertsLoaded: false };
 
 function escape(value) {
@@ -107,13 +108,14 @@ function renderMetrics(data) {
   const next = operations.next_due_at;
   $('next-time').textContent = next ? timeFormat.format(next) : '–';
   $('next-day').textContent = next ? dayFormat.format(next) + ' · 15분 간격 · KST' : '예약 감시 준비 중';
-  const source = { 'github-actions': 'GitHub Actions', timer: '5분 타이머', fallback: '보조 예약', local: '로컬 서버' }[operations.source];
+  const source = { 'github-actions': 'GitHub Actions', systemd: 'Ubuntu 타이머', timer: 'Windows 타이머', fallback: '보조 예약', local: '로컬 서버' }[operations.source];
   $('operations-check').textContent = operations.checked_at
     ? source + ' · 최근 점검 ' + dateTime(operations.checked_at) + ' KST'
     : '아직 확인 기록이 없습니다.';
   $('operations-origins').innerHTML = [
     ['GitHub 정기 예약', operations.checks.schedule],
-    ['5분 타이머', operations.checks.timer],
+    ['Ubuntu 5분 타이머', operations.checks.systemd],
+    ['Windows 5분 타이머', operations.checks.timer],
     ['보조 예약', operations.checks.fallback],
     ['수동 점검', operations.checks.workflow_dispatch],
     ['CI 후 자동 점검', operations.checks.workflow_run],
@@ -157,8 +159,9 @@ function timelineButton(id, source = 'demo') {
 }
 
 function sourceLink(url) {
+  const label = url.includes('/api/operations/collection-runs/') ? '실행 기록' : '원본 로그';
   return '<a class="button secondary compact action-link" target="_blank" rel="noopener noreferrer" href="' +
-    escape(url) + '">원본 로그</a>';
+    escape(url) + '">' + label + '</a>';
 }
 
 function renderIncidents(data) {
@@ -216,8 +219,9 @@ function renderStaging(data) {
     const latest = snapshot ? '최근 정상 ' + dateTime(snapshot.finished_at) + ' KST' : '검증을 통과한 실행 대기';
     return '<div><strong>' + escape(title) + '</strong><p>' + escape(latest + (open ? ' · 미해결 장애 ' + count(open) : '')) + '</p></div>';
   }).join('');
-  const productionSources = incidents.filter((item) => item.source_key && item.resolved_at == null);
-  $('source-incidents').innerHTML = ['all', 'contestly-production'].includes(state.stagingFilter) && productionSources.length
+  const productionSources = incidents.filter((item) => item.source_key && item.resolved_at == null &&
+    (state.stagingFilter === 'all' || state.stagingFilter === item.job));
+  $('source-incidents').innerHTML = productionSources.length
     ? '<ul class="alert-list">' + productionSources.map((item) => '<li><div>' +
       pill('미해결', 'bad') + '<span>' + escape(sourceNames[item.source_key] + ' · ' + incidentNames[item.failure_kind]) +
       '</span><time datetime="' + new Date(item.opened_at).toISOString() + '">' + escape(dateTime(item.opened_at)) +
@@ -231,8 +235,9 @@ function renderStaging(data) {
     const [label, style] = runStatus[run.status];
     const reason = run.failure_kind ? incidentNames[run.failure_kind] : '–';
     const trigger = run.trigger === 'schedule' ? '예약' : '수동';
-    const production = run.job === 'contestly-production';
-    const scenario = production ? (run.run_mode === 'verify' ? '실수집 검증' : '운영 갱신') :
+    const production = isContestlyProduction(run.job);
+    const scenario = run.collector_mode ? (run.collector_mode === 'enforce' ? 'DB 반영 검증' : 'DB 수집 관찰') :
+      production ? (run.run_mode === 'verify' ? '실수집 검증' : '운영 갱신') :
       run.job === 'backup' ? (run.scenario === 'error' ? '필수 테이블 누락' : '정상 복원') : modes[run.scenario];
     const output = production ? count(run.unique_count) :
       run.job === 'backup' && run.evidence ? count(run.evidence.restored_rows) + ' 복원' : count(run.raw_count);
@@ -247,6 +252,18 @@ function renderStaging(data) {
   $('staging-list').innerHTML = '<table class="data-table"><thead><tr><th scope="col">실행 입력</th><th scope="col">결과</th>' +
     '<th scope="col">시작 시각 · KST</th><th scope="col">결과 건수</th><th scope="col">실패 원인</th><th scope="col">GitHub</th>' +
     '</tr></thead><tbody>' + rows.join('') + '</tbody></table>';
+}
+
+async function refreshPublicCollection() {
+  const label = $('public-collection');
+  try {
+    const data = await api('/api/operations/contestly-public');
+    const sources = Object.entries(data.sources).map(([key, source]) =>
+      sourceNames[key] + ' ' + count(source.count) + (source.status === 'success' ? '' : ' (' + (sourceStates[source.status] ?? '미갱신') + ')'));
+    label.textContent = (data.stale ? '마지막 확인 기록 · ' : '') + dateTime(data.updated_at) + ' KST · ' + sources.join(' · ');
+  } catch {
+    label.textContent = '공개 수집 상태를 불러오지 못했습니다.';
+  }
 }
 
 function alertMessage(item) {
@@ -480,7 +497,7 @@ async function showTimeline(id, source) {
   }
   const rows = info.attempts.map((run) => {
     const [label, style] = runStatus[run.status];
-    const production = info.job === 'contestly-production' && run.evidence;
+    const production = isContestlyProduction(info.job) && run.evidence;
     const detail = production ? '통합 ' + count(run.unique_count) : run.evidence ? '복원 ' + count(run.evidence.restored_rows) +
       ' · 무결성 ' + (run.evidence.integrity_ok ? '통과' : '실패') +
       ' · 필수 테이블 ' + (run.evidence.required_tables_ok ? '통과' : '실패') +
@@ -516,7 +533,10 @@ $('restore-input').addEventListener('click', () => perform(async () => {
   await api('/api/input/restore', {});
   return '정상 HTML을 복원했습니다. 장애 기록에서 재실행하세요.';
 }));
-$('refresh').addEventListener('click', () => perform(async () => '최신 작업 상태를 불러왔습니다.'));
+$('refresh').addEventListener('click', () => {
+  refreshPublicCollection();
+  perform(async () => '최신 작업 상태를 불러왔습니다.');
+});
 $('reset').addEventListener('click', () => perform(async () => {
   await api('/api/demo/reset', {});
   state.filter = 'all';
@@ -563,6 +583,7 @@ function selectNavigation() {
 }
 window.addEventListener('hashchange', selectNavigation);
 selectNavigation();
+refreshPublicCollection();
 refresh().catch((error) => setNotice(error.message, true));
 async function processDueDemoWork() {
   const now = Date.now() + state.serverOffset;

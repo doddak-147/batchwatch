@@ -5,12 +5,14 @@ import healthy from '../fixtures/contestly.html';
 import layout from '../fixtures/contestly-layout.html';
 import { createMonitor, operationsScope, UserError } from './monitor.mjs';
 import { activeSession, cookieScope, issueSession, purgeExpiredSessions, sessionCookie } from './sessions.mjs';
-import { defaultRepository, verifyScheduler, verifyTimer } from './scheduler-auth.mjs';
-import { closeInterruptedStaging, recordStaging, stagingStatus } from './staging.mjs';
+import { defaultRepository, verifyScheduler, verifyServiceToken } from './scheduler-auth.mjs';
+import { closeInterruptedStaging, recordStaging, serverRunDetails, stagingStatus } from './staging.mjs';
 import { stagingEventJobs, stagingJobs } from './job-policies.mjs';
 import { readReportDetails, readSevenDayReport } from './operating-report.mjs';
 import { incidentTimeline, recentAlerts, stagingTimeline } from './incident-feed.mjs';
 import { siteScheduler } from './site-scheduler.mjs';
+import { acknowledgeNotification, pendingNotifications } from './operation-notifications.mjs';
+import { publicCollection } from './contestly-public.mjs';
 
 const assetMap = new Map([
   ['/', [html, 'text/html; charset=utf-8']],
@@ -46,10 +48,12 @@ export function evaluateHeartbeat(checkedAt, at = Date.now(), enabledAt = null, 
   };
 }
 
-function schedulerHealth(heartbeat, primary, fallback, timer, enabledAt, at = Date.now()) {
+function schedulerHealth(heartbeat, primary, fallback, timer, systemd, enabledAt, at = Date.now()) {
   if (heartbeat?.source === 'local') {
     return { ...evaluateHeartbeat(heartbeat.checked_at, at, enabledAt), source: 'local' };
   }
+  const alwaysOn = evaluateHeartbeat(systemd?.checked_at ?? null, at, enabledAt, timerHeartbeatTimeoutMs);
+  if (alwaysOn.status === 'healthy') return { ...alwaysOn, source: 'systemd' };
   const external = evaluateHeartbeat(timer?.checked_at ?? null, at, enabledAt, timerHeartbeatTimeoutMs);
   if (external.status === 'healthy') return { ...external, source: 'timer' };
   const github = evaluateHeartbeat(primary?.checked_at ?? null, at, enabledAt);
@@ -61,7 +65,7 @@ function schedulerHealth(heartbeat, primary, fallback, timer, enabledAt, at = Da
 }
 
 export async function operationStatus(db) {
-  const [settings, heartbeat, missed, successful, latest, checks, baseline, fallback, timer] = await Promise.all([
+  const [settings, heartbeat, missed, successful, latest, checks, baseline, fallback, timer, systemd] = await Promise.all([
     db.prepare('SELECT next_due_at FROM monitor_settings WHERE scope=?').bind(operationsScope).first(),
     db.prepare('SELECT checked_at, source FROM monitor_heartbeat WHERE id=1').first(),
     db.prepare("SELECT COUNT(*) AS total FROM incidents WHERE scope=? AND kind='missing'").bind(operationsScope).first(),
@@ -71,13 +75,15 @@ export async function operationStatus(db) {
     db.prepare('SELECT started_at FROM monitor_report_settings WHERE id=1').first(),
     db.prepare('SELECT checked_at FROM monitor_fallback_heartbeat WHERE id=1').first(),
     db.prepare('SELECT checked_at FROM monitor_timer_heartbeat WHERE id=1').first(),
+    db.prepare('SELECT checked_at FROM monitor_systemd_heartbeat WHERE id=1').first(),
   ]);
   const origins = Object.fromEntries(checks.results.map(({ trigger, ...check }) => [trigger, check]));
   if (fallback) origins.fallback = fallback;
   if (timer) origins.timer = timer;
+  if (systemd) origins.systemd = systemd;
   return {
     next_due_at: settings?.next_due_at ?? null, checked_at: heartbeat?.checked_at ?? null,
-    source: heartbeat?.source ?? null, heartbeat: schedulerHealth(heartbeat, origins.schedule, fallback, timer, baseline?.started_at ?? null),
+    source: heartbeat?.source ?? null, heartbeat: schedulerHealth(heartbeat, origins.schedule, fallback, timer, systemd, baseline?.started_at ?? null),
     missed_slots: missed.total, successful_slots: successful.total,
     latest_success_at: latest.finished_at,
     checks: origins,
@@ -93,7 +99,13 @@ export async function runOperationsTick(db, source, now = Date.now, origin = nul
     'INSERT INTO monitor_heartbeat (id, checked_at, source) VALUES (1, ?, ?) ' +
     'ON CONFLICT(id) DO UPDATE SET checked_at=excluded.checked_at, source=excluded.source WHERE excluded.checked_at>=checked_at',
   ).bind(checkedAt, source)];
-  if (['fallback', 'timer'].includes(origin?.trigger)) {
+  if (origin?.trigger === 'systemd') {
+    updates.push(db.prepare(
+      'INSERT INTO monitor_systemd_heartbeat (id, checked_at, collection_enabled_at) VALUES (1, ?, ?) ' +
+      'ON CONFLICT(id) DO UPDATE SET checked_at=MAX(checked_at,excluded.checked_at), ' +
+      'collection_enabled_at=COALESCE(collection_enabled_at,excluded.collection_enabled_at)',
+    ).bind(checkedAt, origin.collectionEnabled ? checkedAt : null));
+  } else if (['fallback', 'timer'].includes(origin?.trigger)) {
     const table = origin.trigger === 'timer' ? 'monitor_timer_heartbeat' : 'monitor_fallback_heartbeat';
     updates.push(db.prepare(
       'INSERT INTO ' + table + ' (id, checked_at) VALUES (1, ?) ' +
@@ -167,18 +179,23 @@ export default {
       }
       if (request.method === 'GET' && pathname === '/api/monitor/health') {
         if (!db) return json(evaluateHeartbeat(null), 503);
-        const [heartbeat, scheduled, baseline, fallback, timer] = await Promise.all([
+        const [heartbeat, scheduled, baseline, fallback, timer, systemd] = await Promise.all([
           db.prepare('SELECT checked_at, source FROM monitor_heartbeat WHERE id=1').first(),
           db.prepare("SELECT checked_at FROM monitor_check_origins WHERE trigger='schedule'").first(),
           db.prepare('SELECT started_at FROM monitor_report_settings WHERE id=1').first(),
           db.prepare('SELECT checked_at FROM monitor_fallback_heartbeat WHERE id=1').first(),
           db.prepare('SELECT checked_at FROM monitor_timer_heartbeat WHERE id=1').first(),
+          db.prepare('SELECT checked_at FROM monitor_systemd_heartbeat WHERE id=1').first(),
         ]);
-        const status = schedulerHealth(heartbeat, scheduled, fallback, timer, baseline?.started_at ?? null);
+        const status = schedulerHealth(heartbeat, scheduled, fallback, timer, systemd, baseline?.started_at ?? null);
         return json(status, status.status === 'healthy' ? 200 : 503);
       }
       if (request.method === 'GET' && pathname === '/api/operations') {
         return json(await operationStatus(db));
+      }
+      if (request.method === 'GET' && pathname === '/api/operations/contestly-public') {
+        const snapshot = await publicCollection();
+        return snapshot ? json(snapshot) : json({ error: 'Contestly 공개 수집 상태를 불러올 수 없습니다.' }, 503);
       }
       if (request.method === 'GET' && pathname === '/api/report') {
         return json(await readSevenDayReport(db));
@@ -208,8 +225,33 @@ export default {
         return json(await runOperationsTick(db, 'github-actions', Date.now, { trigger: claims.event_name, runId }));
       }
       if (request.method === 'POST' && pathname === '/api/monitor/timer') {
-        await verifyTimer(request.headers.get('Authorization'), env.BATCHWATCH_TIMER_TOKEN_SHA256);
+        await verifyServiceToken(request.headers.get('Authorization'), env.BATCHWATCH_TIMER_TOKEN_SHA256);
         return json(await runOperationsTick(db, 'timer', Date.now, { trigger: 'timer' }));
+      }
+      if (request.method === 'POST' && pathname === '/api/monitor/systemd') {
+        await verifyServiceToken(request.headers.get('Authorization'), env.BATCHWATCH_SYSTEMD_TOKEN_SHA256);
+        const input = await jsonInput(request);
+        if (typeof input?.collection_enabled !== 'boolean') throw new UserError(400, '운영 수집 연동 상태를 확인해 주세요.');
+        return json(await runOperationsTick(db, 'systemd', Date.now, { trigger: 'systemd', collectionEnabled: input.collection_enabled }));
+      }
+      if (request.method === 'POST' && pathname === '/api/staging/contestly-server/events') {
+        await verifyServiceToken(request.headers.get('Authorization'), env.BATCHWATCH_COLLECTION_TOKEN_SHA256);
+        const event = await jsonInput(request);
+        if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(event?.run_id ?? '') || typeof event?.scheduled !== 'boolean') {
+          throw new UserError(400, '운영 DB 실행 ID와 예약 상태를 확인해 주세요.');
+        }
+        const trigger = event.scheduled ? 'schedule' : 'workflow_dispatch';
+        return json(await recordStaging(db, { runId: event.run_id, attempt: 1, trigger, job: 'contestly-server' }, event));
+      }
+      if (request.method === 'GET' && pathname === '/api/operations/notifications') {
+        await verifyServiceToken(request.headers.get('Authorization'), env.BATCHWATCH_SYSTEMD_TOKEN_SHA256);
+        return json(await pendingNotifications(db));
+      }
+      if (request.method === 'POST' && pathname === '/api/operations/notifications/ack') {
+        await verifyServiceToken(request.headers.get('Authorization'), env.BATCHWATCH_SYSTEMD_TOKEN_SHA256);
+        const input = await jsonInput(request);
+        if (!/^[a-z0-9-]{1,100}:(opened|resolved)$/.test(input?.id ?? '')) throw new UserError(400, '알림 ID를 확인해 주세요.');
+        return json(await acknowledgeNotification(db, input.id));
       }
 
       const current = cookieScope(request);
@@ -219,6 +261,8 @@ export default {
         return json({ ...demo, operations, staging, alerts: recentAlerts(demo.incidents, staging.incidents) });
       }
       if (request.method === 'GET') {
+        const serverRun = pathname.match(/^\/api\/operations\/collection-runs\/([a-f0-9-]{36})$/);
+        if (serverRun) return json(await serverRunDetails(db, serverRun[1]));
         const reportJob = pathname.match(/^\/api\/report\/([a-z-]+)$/);
         if (reportJob) {
           const now = Date.now();

@@ -1,11 +1,10 @@
 import { minimumRecords } from './collector.mjs';
 import { UserError } from './monitor.mjs';
-import { minuteMs, stagingJobs, stagingRunUrl } from './job-policies.mjs';
+import { isContestlyProduction, minuteMs, stagingJobs, stagingRunUrl } from './job-policies.mjs';
 import { productionMetrics, productionOutcome, reviewProduction, sameProductionEvent, sameReviewedInputs, validCount } from './production-metrics.mjs';
 
 const completionTimeoutMs = 5 * minuteMs;
 const productionTimeoutMs = 35 * minuteMs;
-const productionJob = 'contestly-production';
 const scenarios = ['healthy', 'layout', 'duplicate', 'error'];
 
 function scheduledSlot(startedAt, { interval, offset }) {
@@ -22,7 +21,7 @@ function summary(run) {
 }
 
 function incidentDecisions(run, outcome) {
-  if (run.job !== productionJob || !outcome.evidence) return [{ source: null, kind: outcome.kind, canResolveDrop: true }];
+  if (!isContestlyProduction(run.job) || !outcome.evidence) return [{ source: null, kind: outcome.kind, canResolveDrop: true }];
   const { sources } = JSON.parse(outcome.evidence);
   return [
     { source: null, kind: ['source_unavailable', 'yield_drop'].includes(outcome.kind) ? null : outcome.kind, canResolveDrop: true },
@@ -70,11 +69,24 @@ async function finishStaging(db, run, at, outcome) {
       ).bind(id, at, job, source, Number(canResolveDrop), id, at, status));
     }
   }
-  const attempts = job === productionJob ? 'staging_incident_attempts_by_source' : 'staging_incident_attempts';
+  const attempts = isContestlyProduction(job) ? 'staging_incident_attempts_by_source' : 'staging_incident_attempts';
   statements.push(db.prepare(
     'INSERT OR IGNORE INTO ' + attempts + ' (incident_id, run_id) ' +
     'SELECT i.id, r.id FROM staging_incidents i JOIN staging_runs r ON r.id=i.latest_run_id WHERE r.id=?',
   ).bind(id));
+  if (isContestlyProduction(job)) {
+    statements.push(
+      db.prepare(
+        "INSERT OR IGNORE INTO operation_notifications (id, incident_id, run_id, state, occurred_at) " +
+        "SELECT id||':opened', id, root_run_id, 'opened', opened_at FROM staging_incidents WHERE root_run_id=? AND source_key IS NOT NULL",
+      ).bind(id),
+      db.prepare(
+        "INSERT OR IGNORE INTO operation_notifications (id, incident_id, run_id, state, occurred_at) " +
+        "SELECT id||':resolved', id, latest_run_id, 'resolved', resolved_at FROM staging_incidents " +
+        "WHERE latest_run_id=? AND resolved_at=? AND source_key IS NOT NULL",
+      ).bind(id, at),
+    );
+  }
   await db.batch(statements);
 }
 
@@ -82,7 +94,8 @@ export async function recordStaging(db, identity, event, at = Date.now()) {
   const { runId, attempt, trigger, job = 'contestly' } = identity;
   const id = (job === 'contestly' ? '' : job + '-') + runId + '-' + attempt;
   const previous = await db.prepare('SELECT * FROM staging_runs WHERE id=?').bind(id).first();
-  const production = job === productionJob;
+  const production = isContestlyProduction(job);
+  if (previous && previous.trigger !== trigger) throw new UserError(409, '기존 실행의 예약 유형과 다릅니다.');
 
   if (event?.phase === 'review' && production) {
     if (!previous) throw new UserError(409, '이 실행의 시작 기록을 먼저 보내 주세요.');
@@ -102,17 +115,21 @@ export async function recordStaging(db, identity, event, at = Date.now()) {
   if (event?.phase === 'start') {
     const scenario = production ? 'healthy' : event.scenario;
     const mode = production ? event.mode : null;
+    const collectorMode = job === 'contestly-server' ? event.collector_mode : null;
     if (!(job === 'backup' ? ['healthy', 'error'] : scenarios).includes(scenario) ||
-        (production && (!['publish', 'verify'].includes(mode) || (trigger === 'schedule' && mode !== 'publish')))) {
+        (production && (!['publish', 'verify'].includes(mode) || (trigger === 'schedule' && mode !== 'publish'))) ||
+        (job === 'contestly-server' && !['observe', 'enforce'].includes(collectorMode))) {
       throw new UserError(400, '등록된 실행 모드가 아닙니다.');
     }
     const expectedAt = trigger === 'schedule' ? scheduledSlot(at, stagingJobs[job]) : null;
     await db.prepare(
-      "INSERT OR IGNORE INTO staging_runs (id, run_id, attempt, trigger, scenario, expected_at, started_at, status, job, run_mode) " +
-      "VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)",
-    ).bind(id, runId, attempt, trigger, scenario, expectedAt, at, job, mode).run();
+      "INSERT OR IGNORE INTO staging_runs (id, run_id, attempt, trigger, scenario, expected_at, started_at, status, job, run_mode, collector_mode) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)",
+    ).bind(id, runId, attempt, trigger, scenario, expectedAt, at, job, mode, collectorMode).run();
     const recorded = await db.prepare('SELECT * FROM staging_runs WHERE id=?').bind(id).first();
-    if (recorded.scenario !== scenario || recorded.run_mode !== mode) throw new UserError(409, '기존 실행 모드와 다릅니다.');
+    if (recorded.scenario !== scenario || recorded.run_mode !== mode || recorded.collector_mode !== collectorMode) {
+      throw new UserError(409, '기존 실행 모드와 다릅니다.');
+    }
     return summary(recorded);
   } else {
     if (!['complete', 'error'].includes(event?.phase)) throw new UserError(400, '테스트 실행 이벤트를 확인해 주세요.');
@@ -159,12 +176,18 @@ export async function recordStaging(db, identity, event, at = Date.now()) {
 
 export async function closeInterruptedStaging(db, at) {
   const { results } = await db.prepare(
-    "SELECT id, job, run_mode FROM staging_runs WHERE status='running' AND ((job=? AND started_at<=?) OR (job<>? AND started_at<=?)) " +
-    "ORDER BY started_at LIMIT 20",
-  ).bind(productionJob, at - productionTimeoutMs, productionJob, at - completionTimeoutMs).all();
+    "SELECT id, job, run_mode FROM staging_runs WHERE status='running' AND started_at<=? - " +
+    "CASE WHEN job IN ('contestly-production','contestly-server') THEN ? ELSE ? END ORDER BY started_at LIMIT 20",
+  ).bind(at, productionTimeoutMs, completionTimeoutMs).all();
   for (const run of results) {
     await finishStaging(db, run, at, { kind: 'timeout', raw: null, unique: null, duplicates: null });
   }
+}
+
+export async function serverRunDetails(db, id) {
+  const run = await db.prepare("SELECT * FROM staging_runs WHERE job='contestly-server' AND run_id=?").bind(id).first();
+  if (!run) throw new UserError(404, '운영 DB 수집 기록을 찾을 수 없습니다.');
+  return summary(run);
 }
 
 export async function stagingStatus(db) {

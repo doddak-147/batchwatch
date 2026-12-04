@@ -131,10 +131,14 @@
           <div class="card-heading records-heading">
             <div><h2 id="staging-title">연동 작업</h2><p>Contestly 운영 수집, 테스트 수집, SQLite 백업 복원의 실행 결과를 확인하세요.</p></div>
             <label class="record-filter"><span class="screen-reader-only">연동 작업 필터</span>
-              <select id="staging-filter"><option value="all">전체 작업</option><option value="contestly-production">Contestly 운영 수집</option><option value="contestly">Contestly 테스트 수집</option><option value="backup">SQLite 복원</option></select>
+              <select id="staging-filter"><option value="all">전체 작업</option><option value="contestly-server">Contestly 운영 DB</option><option value="contestly-production">Contestly 운영 수집</option><option value="contestly">Contestly 테스트 수집</option><option value="backup">SQLite 복원</option></select>
             </label>
           </div>
           <div class="staging-summaries" id="staging-summary">연동 작업 결과를 확인 중입니다.</div>
+          <section class="report-details" aria-labelledby="public-collection-title">
+            <h3 id="public-collection-title">Contestly 공개 DB 현황</h3>
+            <p id="public-collection" aria-live="polite">공개 수집 상태를 불러오는 중입니다.</p>
+          </section>
           <div id="source-incidents" aria-live="polite"></div>
           <div id="staging-list"></div>
         </section>

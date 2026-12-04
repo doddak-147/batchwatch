@@ -36,11 +36,11 @@ async function sourceBaseline(db, key, metric, run) {
   const { results } = await db.prepare(
     "WITH comparable AS (SELECT started_at, json_extract(evidence_json, ?) AS count, " +
     "ROW_NUMBER() OVER (PARTITION BY run_id ORDER BY attempt DESC) AS ranking FROM staging_runs " +
-    "WHERE job='contestly-production' AND run_mode='publish' AND started_at<? AND run_id<>? " +
+    "WHERE job=? AND run_mode='publish' AND started_at<? AND run_id<>? " +
     "AND (status='succeeded' OR (json_extract(evidence_json,'$.reviewed')=1 AND json_extract(evidence_json,'$.outcome')='success')) " +
     "AND json_extract(evidence_json, ?) IS ? AND json_extract(evidence_json, ?)='success' AND json_extract(evidence_json, ?)=0) " +
     "SELECT count FROM comparable WHERE ranking=1 ORDER BY started_at DESC LIMIT ?",
-  ).bind(path + '.fetched_count', run.started_at, run.run_id, path + '.max_pages', metric.max_pages,
+  ).bind(path + '.fetched_count', run.job, run.started_at, run.run_id, path + '.max_pages', metric.max_pages,
     path + '.status', path + '.anomaly', baselineLimit).all();
   const counts = results.map(({ count }) => count).sort((a, b) => a - b);
   const middle = Math.floor(counts.length / 2);

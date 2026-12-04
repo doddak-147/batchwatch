@@ -13,7 +13,7 @@ const operationalRetryDelays = [30_000, 120_000];
 const connectionErrors = new Set(['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT']);
 
 export function isScheduledCheck(trigger) {
-  return ['schedule', 'timer', 'fallback', 'local'].includes(trigger);
+  return ['schedule', 'timer', 'systemd', 'fallback', 'local'].includes(trigger);
 }
 
 export class UserError extends Error {

@@ -7,6 +7,7 @@ import { before, test } from 'node:test';
 import { SignJWT, generateKeyPair } from 'jose';
 import { loadMigrations, openLocalDatabase } from '../src/local-db.mjs';
 import { verifyScheduler } from '../src/scheduler-auth.mjs';
+import { normalizePublicCollection } from '../src/contestly-public.mjs';
 import { collect } from '../src/collector.mjs';
 import { purgeExpiredSessions } from '../src/sessions.mjs';
 import { closeInterruptedStaging, recordStaging, stagingStatus } from '../src/staging.mjs';
@@ -692,4 +693,69 @@ test('opens a public report recovery timeline for older decimal slot IDs only wi
   await visitor.post('/api/demo', { mode: 'layout' });
   const demo = (await visitor.dashboard()).incidents[0].id;
   assert.equal((await visitor.request('/api/operations/incidents/' + demo + '/timeline')).status, 404);
+});
+
+test('isolates Ubuntu service credentials and queues each source transition once', async (context) => {
+  const { db } = await testMonitor(context);
+  const monitorToken = 'a'.repeat(64);
+  const collectionToken = 'b'.repeat(64);
+  const hash = (value) => createHash('sha256').update(value).digest('hex');
+  const env = { DB: db, BATCHWATCH_SYSTEMD_TOKEN_SHA256: hash(monitorToken), BATCHWATCH_COLLECTION_TOKEN_SHA256: hash(collectionToken) };
+  const request = (path, token, body) => httpWorker.fetch(new Request('https://batchwatch.example' + path, {
+    method: body ? 'POST' : 'GET',
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+  }), env);
+  const timers = '/api/monitor/systemd';
+  const tick = { collection_enabled: true };
+  assert.equal((await request(timers, collectionToken, tick)).status, 403);
+  const signal = await request(timers, monitorToken, tick);
+  assert.equal((await signal.json()).heartbeat.source, 'systemd');
+
+  const route = '/api/staging/contestly-server/events';
+  const notify = '/api/operations/notifications';
+  const first = '00000000-0000-4000-8000-000000000001';
+  const next = '00000000-0000-4000-8000-000000000002';
+  const cached = { status: 'cached', fetched_count: null, count: 90, pages: null, max_pages: 5 };
+  const healthy = { ...cached, status: 'success', fetched_count: 45, pages: 3 };
+  async function send(runId, wevity) {
+    const base = { run_id: runId, scheduled: true };
+    const sources = { thinkcontest: { ...healthy, max_pages: null }, wevity, contestkorea: healthy };
+    const metrics = { ...base, outcome: 'success', raw_count: 270, unique_count: 230, sources };
+    assert.equal((await request(route, collectionToken, {
+      ...base, phase: 'start', mode: 'publish', collector_mode: 'observe',
+    })).status, 200);
+    assert.equal((await request(route, collectionToken, { ...metrics, phase: 'review' })).status, 200);
+    const result = { ...metrics, phase: 'complete' };
+    assert.equal((await request(route, collectionToken, result)).status, 200);
+    assert.equal((await request(route, collectionToken, result)).status, 200);
+  }
+  assert.equal((await request(route, monitorToken, { phase: 'error' })).status, 403);
+  await send(first, cached);
+  await send(next, healthy);
+  assert.equal((await request(notify, collectionToken)).status, 403);
+  const events = await (await request(notify, monitorToken)).json();
+  assert.deepEqual(events.map(({ source, state }) => [source, state]), [['위비티', 'opened'], ['위비티', 'resolved']]);
+  assert.equal(events[0].collected, null);
+  assert.match(events[1].log_url, /collection-runs\/00000000-0000-4000-8000-000000000002$/);
+  assert.equal((await (await request('/api/operations/collection-runs/' + next, monitorToken)).json()).collector_mode, 'observe');
+  for (const event of events) {
+    assert.equal((await request(notify + '/ack', monitorToken, { id: event.id })).status, 200);
+    assert.equal((await request(notify + '/ack', monitorToken, { id: event.id })).status, 200);
+  }
+  assert.deepEqual(await (await request(notify, monitorToken)).json(), []);
+});
+
+test('shows a sanitized public collection snapshot without importing it as execution evidence', () => {
+  const stamp = '2026-12-04T09:01:41+09:00';
+  const snapshot = normalizePublicCollection({
+    updated_at: stamp,
+    sources: {
+      wevity: { status: 'success', count: 204, last_success_at: stamp, debug: 'private detail' },
+      extra: { status: 'success', count: 5 },
+    },
+  });
+  assert.deepEqual(snapshot, { updated_at: Date.parse(stamp), sources: {
+    wevity: { status: 'success', count: 204, last_success_at: Date.parse(stamp) },
+  } });
 });
