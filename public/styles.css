@@ -150,6 +150,16 @@ fieldset { min-width: 0; padding: 0; margin: 0; border: 0; }
 .status-pill.warning { background: var(--warn-bg); color: var(--warn); }
 .status-pill.neutral { background: #eaf0ed; color: #405850; }
 .incident-retry { display: block; margin-top: .35rem; color: var(--muted); }
+.report-details { margin-top: 1rem; border-top: 1px solid var(--line); padding: 1rem 1.15rem; }
+.report-details h3 { margin: 0 0 .7rem; }
+.report-details [aria-pressed="true"] { color: var(--accent-dark); background: var(--accent-soft); }
+.report-evidence, .report-attempts, .source-metrics { list-style: none; padding-left: 0; }
+.report-evidence > li { padding: .65rem 0; border-top: 1px solid var(--line); }
+.report-evidence > li, .report-attempts > li { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.report-attempts { width: 100%; margin: 0; }
+.report-attempts > li { padding: .35rem 0; }
+.source-metrics > li { margin-top: .6rem; }
+.source-metrics > li .status-pill { margin-left: .5rem; }
 .empty { min-height: 85px; display: grid; place-items: center; border-top: 1px solid #edf2f0; padding: 1rem; color: var(--muted); font-size: .9rem; text-align: center; }
 .empty.pending { color: var(--warn); background: #fffaf4; }
 .footer div { display: flex; gap: .8rem; flex-wrap: wrap; }

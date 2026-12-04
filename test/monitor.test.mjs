@@ -10,7 +10,8 @@ import { collect } from '../src/collector.mjs';
 import { purgeExpiredSessions } from '../src/sessions.mjs';
 import { closeInterruptedStaging, recordStaging, stagingStatus } from '../src/staging.mjs';
 import { recentAlerts, stagingTimeline } from '../src/incident-feed.mjs';
-import { readSevenDayReport, summarizeSchedule } from '../src/operating-report.mjs';
+import { readReportDetails, readSevenDayReport, summarizeSchedule } from '../src/operating-report.mjs';
+import { dayMs } from '../src/job-policies.mjs';
 import { createMonitor, demoGraceMs, demoRetryDelays, fallbackMinAgeMs, runTimeoutMs, scheduleGraceMs, scheduleIntervalMs } from '../src/monitor.mjs';
 
 const read = (name) => readFile(new URL('../' + name, import.meta.url), 'utf8');
@@ -538,4 +539,77 @@ test('keeps recent scheduled report statuses and the recovery median separate', 
   assert.equal(report.evaluated, 5);
   assert.equal(report.median_recovery_ms, 10);
   assert.equal(report.latest_success_at, 250);
+});
+
+test('attributes a real collection drop to one comparable source and recovers the same incident', async (context) => {
+  const { db, time } = await testMonitor(context);
+  const day = Math.floor(time() / dayMs) * dayMs;
+  const job = 'contestly-production';
+  const source = (fetched_count, max_pages) => ({ status: 'success', fetched_count, count: 150, pages: 5, max_pages });
+  const metrics = (wevity, maxPages = 5) => ({
+    phase: 'complete', outcome: 'success', raw_count: 450, unique_count: 350,
+    sources: {
+      thinkcontest: source(100, null), wevity: source(wevity, maxPages), contestkorea: source(80, 5),
+    },
+  });
+  async function collect(runId, index, complete, mode = 'publish', trigger = 'schedule') {
+    const identity = { runId: String(runId), attempt: 1, trigger, job };
+    const at = day + dayMs * index + 100;
+    await recordStaging(db, identity, { phase: 'start', mode }, at);
+    return recordStaging(db, identity, complete, at + 100);
+  }
+  for (const [index, n] of [90, 100, 110].entries()) await collect(index + 500, index, metrics(n));
+  const verify = await collect(503, 2.5, metrics(12), 'verify', 'workflow_dispatch');
+  assert.equal(verify.failure_kind, 'yield_drop');
+  assert.equal((await stagingStatus(db)).incidents.length, 0);
+  const alternate = await collect(504, 2.75, metrics(17, 2));
+  assert.equal(alternate.evidence.sources.wevity.sample_count, 0);
+
+  const failed = await collect(505, 3, metrics(8));
+  assert.equal(failed.failure_kind, 'yield_drop');
+  assert.deepEqual(failed.evidence.sources.wevity, {
+    ...source(8, 5), sample_count: 3, baseline_count: 100, below_count: 50, anomaly: true,
+  });
+  assert.equal(failed.evidence.sources.thinkcontest.anomaly, false);
+  const incident = (await stagingStatus(db)).incidents[0];
+  assert.equal(incident.job, job);
+  const recovered = await collect(506, 4, metrics(105));
+  assert.equal(recovered.status, 'succeeded');
+  assert.equal(recovered.evidence.sources.wevity.sample_count, 3);
+  const state = await stagingStatus(db);
+  assert.equal(state.incidents[0].id, incident.id);
+  assert.equal(state.incidents[0].resolved_at, recovered.finished_at);
+  assert.equal(state.snapshots[job].id, recovered.id);
+  assert.match(recovered.source_url, /contest-project\/actions\/runs\/506/);
+
+  const original = { runId: '505', attempt: 1, trigger: 'schedule', job };
+  assert.deepEqual(await recordStaging(db, original, metrics(8), day + dayMs * 5), failed);
+  await assert.rejects(recordStaging(db, original, metrics(6), day + dayMs * 5), (error) => error.status === 409);
+
+  const until = day + dayMs * 4 + 60 * 60_000;
+  const report = await readSevenDayReport(db, until);
+  const published = report.jobs.find((row) => row.key === job);
+  const slots = await readReportDetails(db, job, { until, category: 'slots', page: 1 });
+  const recoveries = await readReportDetails(db, job, { until, category: 'recoveries', page: 1 });
+  assert.equal(published.evaluated, slots.total);
+  assert.equal(published.failed, slots.rows.filter((row) => row.status === 'failed').length);
+  assert.equal(published.recovery_count, recoveries.total);
+  assert.equal(recoveries.rows[0].id, incident.id);
+  assert.equal(slots.rows[0].attempts[0].source_url, recovered.source_url);
+  assert.equal(slots.rows.flatMap((row) => row.attempts).some((run) => run.source_url.includes('/runs/503/')), false);
+});
+
+test('returns evidence for a cached source without treating cached counts as new data', async (context) => {
+  const { db, time } = await testMonitor(context);
+  const identity = { runId: '600', attempt: 1, trigger: 'schedule', job: 'contestly-production' };
+  const cached = { status: 'cached', fetched_count: null, count: 120, pages: null, max_pages: 5 };
+  const other = { ...cached, status: 'success', fetched_count: 40, pages: 3 };
+  await recordStaging(db, identity, { phase: 'start', mode: 'publish' }, time());
+  const result = await recordStaging(db, identity, {
+    phase: 'complete', outcome: 'success', raw_count: 360, unique_count: 290,
+    sources: { thinkcontest: { ...other, max_pages: null }, wevity: cached, contestkorea: other },
+  }, time() + 100);
+  assert.equal(result.failure_kind, 'source_unavailable');
+  assert.equal(result.evidence.sources.wevity.fetched_count, null);
+  assert.equal(result.evidence.sources.wevity.count, 120);
 });

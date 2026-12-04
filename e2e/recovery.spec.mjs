@@ -55,3 +55,15 @@ test('recovers a temporary source error when the source is restored before the r
   await expect(dialog).toContainText('원본의 HTTP 503 응답');
   await expect(dialog).toContainText(/자동 재시도 [12]회차 · 고유 ID 6건/);
 });
+
+test('shows the separate time bases behind the same report row', async ({ page }) => {
+  await page.goto('/#report');
+  const row = page.locator('#report-list').getByRole('row', { name: /Contestly 운영 수집/ });
+  await row.getByRole('button', { name: '집계 근거' }).click();
+  const details = page.locator('#report-details');
+  await expect(details.getByRole('heading')).toHaveText('Contestly 운영 수집 집계 근거');
+  await expect(details).toContainText('예약 시각 기준');
+  await details.getByRole('button', { name: '해결된 장애' }).click();
+  await expect(details).toContainText('해결 시각 기준');
+  await expect(details).toContainText('이 기간에 해당하는 기록이 없습니다');
+});

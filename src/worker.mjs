@@ -7,8 +7,8 @@ import { createMonitor, operationsScope, UserError } from './monitor.mjs';
 import { activeSession, cookieScope, issueSession, purgeExpiredSessions, sessionCookie } from './sessions.mjs';
 import { defaultRepository, verifyScheduler } from './scheduler-auth.mjs';
 import { closeInterruptedStaging, recordStaging, stagingStatus } from './staging.mjs';
-import { stagingJobs } from './job-policies.mjs';
-import { readSevenDayReport } from './operating-report.mjs';
+import { stagingEventJobs, stagingJobs } from './job-policies.mjs';
+import { readReportDetails, readSevenDayReport } from './operating-report.mjs';
 import { incidentTimeline, recentAlerts, stagingTimeline } from './incident-feed.mjs';
 import { siteScheduler } from './site-scheduler.mjs';
 
@@ -179,8 +179,8 @@ export default {
       if (request.method === 'GET' && pathname === '/api/staging') {
         return json(await stagingStatus(db));
       }
-      if (request.method === 'POST' && ['/api/staging/events', '/api/staging/backup/events'].includes(pathname)) {
-        const job = pathname.includes('/backup/') ? 'backup' : 'contestly';
+      if (request.method === 'POST' && Object.hasOwn(stagingEventJobs, pathname)) {
+        const job = stagingEventJobs[pathname];
         const claims = await verifyScheduler(request.headers.get('Authorization'), {
           audience: url.origin, repository: stagingJobs[job].repository, workflow: stagingJobs[job].workflow,
         });
@@ -208,6 +208,22 @@ export default {
         return json({ ...demo, operations, staging, alerts: recentAlerts(demo.incidents, staging.incidents) });
       }
       if (request.method === 'GET') {
+        const reportJob = pathname.match(/^\/api\/report\/([a-z-]+)$/);
+        if (reportJob) {
+          const now = Date.now();
+          const until = Number(url.searchParams.get('until') ?? now);
+          const category = url.searchParams.get('category') ?? 'slots';
+          const page = Number(url.searchParams.get('page') ?? 1);
+          if (!Number.isSafeInteger(until) || until < now - 3_600_000 || until > now ||
+              !['slots', 'recoveries'].includes(category) || !Number.isInteger(page) || page < 1 || page > 100) {
+            throw new UserError(400, '집계 기준 시각과 페이지를 확인해 주세요.');
+          }
+          return json(await readReportDetails(db, reportJob[1], { until, category, page }));
+        }
+        const operationsCase = pathname.match(/^\/api\/operations\/incidents\/([a-z0-9-]+)\/timeline$/i);
+        if (operationsCase) return json(await incidentTimeline(db, operationsScope, operationsCase[1]));
+        const operationsRun = pathname.match(/^\/api\/operations\/runs\/([a-z0-9-]+)$/i);
+        if (operationsRun) return json(await monitorFor(db, Date.now, operationsScope).runDetails(operationsRun[1]));
         const stagingCase = pathname.match(/^\/api\/staging\/incidents\/([a-z0-9-]+)\/timeline$/i);
         if (stagingCase) return json(await stagingTimeline(db, stagingCase[1]));
         const incident = pathname.match(/^\/api\/incidents\/([a-z0-9-]+)\/timeline$/i);

@@ -1,5 +1,5 @@
 import { UserError } from './monitor.mjs';
-import { stagingJobs } from './job-policies.mjs';
+import { stagingRunUrl } from './job-policies.mjs';
 
 export function recentAlerts(demoIncidents, stagingIncidents) {
   const alerts = [];
@@ -46,7 +46,7 @@ export async function stagingTimeline(db, id) {
     ...incident,
     attempts: results.map(({ evidence_json, ...run }) => ({
       ...run, evidence: evidence_json ? JSON.parse(evidence_json) : null,
-      source_url: 'https://github.com/' + stagingJobs[incident.job].repository + '/actions/runs/' + run.run_id + '/attempts/' + run.attempt,
+      source_url: stagingRunUrl(incident.job, run.run_id, run.attempt),
     })),
   };
 }

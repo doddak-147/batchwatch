@@ -18,4 +18,22 @@ export const stagingJobs = {
     offset: 23 * minuteMs,
     grace: 30 * minuteMs,
   },
+  'contestly-production': {
+    repository: 'doddak-147/contest-project',
+    workflow: 'update-contests.yml',
+    title: 'Contestly 운영 수집',
+    interval: dayMs,
+    offset: 0,
+    grace: 60 * minuteMs,
+  },
 };
+
+export const stagingEventJobs = {
+  '/api/staging/events': 'contestly',
+  '/api/staging/backup/events': 'backup',
+  '/api/staging/contestly-production/events': 'contestly-production',
+};
+
+export function stagingRunUrl(job, runId, attempt) {
+  return 'https://github.com/' + stagingJobs[job].repository + '/actions/runs/' + runId + '/attempts/' + attempt;
+}

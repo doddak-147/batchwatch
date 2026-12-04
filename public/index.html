@@ -128,9 +128,9 @@
 
         <section class="card records-card" id="staging" aria-labelledby="staging-title">
           <div class="card-heading records-heading">
-            <div><h2 id="staging-title">연동 작업</h2><p>Contestly 테스트 수집과 SQLite 백업 복원 검증을 확인하세요.</p></div>
+            <div><h2 id="staging-title">연동 작업</h2><p>Contestly 운영 수집, 테스트 수집, SQLite 백업 복원의 실행 결과를 확인하세요.</p></div>
             <label class="record-filter"><span class="screen-reader-only">연동 작업 필터</span>
-              <select id="staging-filter"><option value="all">전체 작업</option><option value="contestly">Contestly</option><option value="backup">SQLite 복원</option></select>
+              <select id="staging-filter"><option value="all">전체 작업</option><option value="contestly-production">Contestly 운영 수집</option><option value="contestly">Contestly 테스트 수집</option><option value="backup">SQLite 복원</option></select>
             </label>
           </div>
           <div class="staging-summaries" id="staging-summary">연동 작업 결과를 확인 중입니다.</div>
@@ -142,7 +142,16 @@
             <div><h2 id="report-title">최근 7일 운영 리포트</h2><p id="report-period">예정된 작업 중 판정을 마친 실행을 집계합니다.</p></div>
           </div>
           <div id="report-list"><p class="empty">예약 실적을 불러오는 중입니다.</p></div>
-          <p class="report-foot">정시 성공률은 정시 완료 건수를 판정한 예약 건수로 나눈 값입니다. 복구 시간은 예약 장애의 중앙값입니다.</p>
+          <p class="report-foot">정시 성공률은 기간 내 예정 시각과 완료 마감으로 판정합니다. 복구 시간은 기간 내 해결된 예약 장애의 감지부터 해결까지 걸린 시간의 중앙값입니다.</p>
+          <section id="report-details" class="report-details" aria-labelledby="report-details-title" hidden>
+            <h3 id="report-details-title"></h3>
+            <div class="table-actions">
+              <button type="button" class="button secondary compact" data-report-category="slots">예약 실행</button>
+              <button type="button" class="button secondary compact" data-report-category="recoveries">해결된 장애</button>
+            </div>
+            <div id="report-detail-list" aria-live="polite"></div>
+            <div id="report-pagination" class="table-actions"></div>
+          </section>
         </section>
 
         <section class="card records-card" id="alerts" aria-labelledby="alerts-title">

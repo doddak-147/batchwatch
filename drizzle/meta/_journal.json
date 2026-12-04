@@ -36,6 +36,13 @@
       "breakpoints": true,
       "idx": 4,
       "tag": "0004_fallback_and_retries"
+    },
+    {
+      "version": "6",
+      "when": 1796339700000,
+      "breakpoints": true,
+      "idx": 5,
+      "tag": "0005_contestly_production"
     }
   ]
 }
