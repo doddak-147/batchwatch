@@ -89,7 +89,7 @@ npm run test:e2e
 
 Sites에 배포할 때 프로젝트 소유자의 계정 이메일을 서버 암호화 환경 변수 `BATCHWATCH_SCHEDULER_OWNER_EMAIL`에 지정합니다. 배포를 갱신한 뒤 그 소유자에게 연결된 예약 작업이 `batchwatch_scheduled_check`의 `run` 모드를 호출합니다. Sites가 인증한 계정 이메일을 확인하며 `status`는 점검 기록을 변경하지 않습니다.
 
-5분 타이머는 Windows 작업 스케줄러에서 `scripts/run-timer.ps1`을 실행합니다. 로그인한 계정의 DPAPI로 암호화한 토큰을 `%LOCALAPPDATA%\BatchWatch\timer-token`에 저장하며, Sites 서버에는 SHA-256 해시 `BATCHWATCH_TIMER_TOKEN_SHA256`를 설정합니다. 해당 Windows 계정이 로그인되어 있고 PC가 켜져 있을 때 실행됩니다.
+Windows의 5분 타이머는 사용자 시작 프로그램에서 `scripts/run-timer.ps1 -Repeat`를 실행합니다. 스크립트는 한 번만 실행하는 모드도 지원합니다. 로그인한 계정의 DPAPI로 암호화한 토큰을 `%LOCALAPPDATA%\BatchWatch\timer-token`에 저장하며, Sites 서버에는 SHA-256 해시 `BATCHWATCH_TIMER_TOKEN_SHA256`를 설정합니다. 해당 계정이 로그인되어 있고 PC가 켜져 있을 때 실행됩니다.
 
 | 구성 | 역할 |
 | --- | --- |
