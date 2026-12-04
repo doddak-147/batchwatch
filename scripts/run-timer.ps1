@@ -1,6 +1,9 @@
 param([switch]$Repeat)
 
 $ErrorActionPreference = 'Stop'
+foreach ($name in 'Microsoft.PowerShell.Security', 'Microsoft.PowerShell.Utility') {
+    Import-Module -Name (Join-Path $PSHOME "Modules\$name\$name.psd1")
+}
 
 function Invoke-BatchWatchTick {
     $tokenPath = Join-Path $env:LOCALAPPDATA 'BatchWatch\timer-token'
@@ -19,7 +22,7 @@ if (!$Repeat) {
     return
 }
 
-$lock = [Threading.Mutex]::new($false, 'Local\BatchWatchFiveMinuteTimer')
+$lock = [Threading.Mutex]::new($false, 'Local\BatchWatchScheduledMonitor')
 $acquired = $false
 try {
     try { $acquired = $lock.WaitOne(0) }
@@ -29,7 +32,7 @@ try {
     while ($true) {
         $nextCheck = [DateTimeOffset]::UtcNow.AddMinutes(5)
         try { Invoke-BatchWatchTick }
-        catch { Write-Warning 'BatchWatch timer could not record this check.' }
+        catch { Write-Warning ('BatchWatch timer could not record this check. ' + $_.Exception.Message) }
 
         do {
             $remaining = [Math]::Ceiling(($nextCheck - [DateTimeOffset]::UtcNow).TotalSeconds)
