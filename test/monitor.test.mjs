@@ -7,7 +7,7 @@ import { before, test } from 'node:test';
 import { SignJWT, generateKeyPair } from 'jose';
 import { loadMigrations, openLocalDatabase } from '../src/local-db.mjs';
 import { verifyScheduler } from '../src/scheduler-auth.mjs';
-import { normalizePublicCollection } from '../src/contestly-public.mjs';
+import { normalizePublicCollection, storePublicCollection } from '../src/contestly-public.mjs';
 import { collect } from '../src/collector.mjs';
 import { purgeExpiredSessions } from '../src/sessions.mjs';
 import { closeInterruptedStaging, recordStaging, stagingStatus } from '../src/staging.mjs';
@@ -758,4 +758,16 @@ test('shows a sanitized public collection snapshot without importing it as execu
   assert.deepEqual(snapshot, { updated_at: Date.parse(stamp), sources: {
     wevity: { status: 'success', count: 204, last_success_at: Date.parse(stamp) },
   } });
+});
+
+test('keeps a newer observed public snapshot when a stale response arrives', async (context) => {
+  const { db, time } = await testMonitor(context);
+  const snapshot = (updated, count) => ({
+    updated_at: new Date(updated).toISOString(), sources: { wevity: { count, status: 'success' } },
+  });
+  await storePublicCollection(db, snapshot(time(), 204), time());
+  await storePublicCollection(db, snapshot(time() - 1, 25), time() + 1);
+  const stored = await db.prepare('SELECT data_json FROM public_collection_cache WHERE id=1').first();
+  assert.equal(JSON.parse(stored.data_json).sources.wevity.count, 204);
+  assert.equal((await db.prepare("SELECT COUNT(*) AS count FROM staging_runs").first()).count, 0);
 });

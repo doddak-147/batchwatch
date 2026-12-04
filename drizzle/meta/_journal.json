@@ -57,6 +57,13 @@
       "breakpoints": true,
       "idx": 7,
       "tag": "0007_server_operations"
+    },
+    {
+      "version": "6",
+      "when": 1796364300000,
+      "breakpoints": true,
+      "idx": 8,
+      "tag": "0008_public_collection_cache"
     }
   ]
 }

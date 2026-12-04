@@ -12,7 +12,7 @@ import { readReportDetails, readSevenDayReport } from './operating-report.mjs';
 import { incidentTimeline, recentAlerts, stagingTimeline } from './incident-feed.mjs';
 import { siteScheduler } from './site-scheduler.mjs';
 import { acknowledgeNotification, pendingNotifications } from './operation-notifications.mjs';
-import { publicCollection } from './contestly-public.mjs';
+import { publicCollection, storePublicCollection } from './contestly-public.mjs';
 
 const assetMap = new Map([
   ['/', [html, 'text/html; charset=utf-8']],
@@ -194,8 +194,13 @@ export default {
         return json(await operationStatus(db));
       }
       if (request.method === 'GET' && pathname === '/api/operations/contestly-public') {
-        const snapshot = await publicCollection();
+        const snapshot = await publicCollection(db);
         return snapshot ? json(snapshot) : json({ error: 'Contestly 공개 수집 상태를 불러올 수 없습니다.' }, 503);
+      }
+      if (request.method === 'POST' && pathname === '/api/operations/contestly-public') {
+        await verifyServiceToken(request.headers.get('Authorization'), env.BATCHWATCH_TIMER_TOKEN_SHA256);
+        await storePublicCollection(db, await jsonInput(request));
+        return json({ status: 'recorded' });
       }
       if (request.method === 'GET' && pathname === '/api/report') {
         return json(await readSevenDayReport(db));
@@ -232,6 +237,9 @@ export default {
         await verifyServiceToken(request.headers.get('Authorization'), env.BATCHWATCH_SYSTEMD_TOKEN_SHA256);
         const input = await jsonInput(request);
         if (typeof input?.collection_enabled !== 'boolean') throw new UserError(400, '운영 수집 연동 상태를 확인해 주세요.');
+        if (input.public_collection) {
+          await storePublicCollection(db, input.public_collection).catch(() => console.warn('Could not update the public catalogue status.'));
+        }
         return json(await runOperationsTick(db, 'systemd', Date.now, { trigger: 'systemd', collectionEnabled: input.collection_enabled }));
       }
       if (request.method === 'POST' && pathname === '/api/staging/contestly-server/events') {
