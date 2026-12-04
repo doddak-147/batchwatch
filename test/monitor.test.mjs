@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFile, mkdtemp, rm, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -556,6 +557,8 @@ test('attributes a real collection drop to one comparable source and recovers th
     const identity = { runId: String(runId), attempt: 1, trigger, job };
     const at = day + dayMs * index + 100;
     await recordStaging(db, identity, { phase: 'start', mode }, at);
+    const review = await recordStaging(db, identity, { ...complete, phase: 'review' }, at + 50);
+    if (runId === 505) assert.deepEqual(review.blocked_sources, ['wevity']);
     return recordStaging(db, identity, complete, at + 100);
   }
   for (const [index, n] of [90, 100, 110].entries()) await collect(index + 500, index, metrics(n));
@@ -567,12 +570,15 @@ test('attributes a real collection drop to one comparable source and recovers th
 
   const failed = await collect(505, 3, metrics(8));
   assert.equal(failed.failure_kind, 'yield_drop');
+  assert.equal(failed.evidence.reviewed, true);
+  assert.deepEqual(failed.evidence.blocked_sources, ['wevity']);
   assert.deepEqual(failed.evidence.sources.wevity, {
     ...source(8, 5), sample_count: 3, baseline_count: 100, below_count: 50, anomaly: true,
   });
   assert.equal(failed.evidence.sources.thinkcontest.anomaly, false);
   const incident = (await stagingStatus(db)).incidents[0];
   assert.equal(incident.job, job);
+  assert.equal(incident.source_key, 'wevity');
   const recovered = await collect(506, 4, metrics(105));
   assert.equal(recovered.status, 'succeeded');
   assert.equal(recovered.evidence.sources.wevity.sample_count, 3);
@@ -612,6 +618,61 @@ test('returns evidence for a cached source without treating cached counts as new
   assert.equal(result.failure_kind, 'source_unavailable');
   assert.equal(result.evidence.sources.wevity.fetched_count, null);
   assert.equal(result.evidence.sources.wevity.count, 120);
+});
+
+test('keeps independent source timelines when two sources fail and only one recovers', async (context) => {
+  const { db, time } = await testMonitor(context);
+  const job = 'contestly-production';
+  const cached = { status: 'cached', fetched_count: null, count: 80, pages: null, max_pages: 5 };
+  const healthy = { ...cached, status: 'success', fetched_count: 40, pages: 3 };
+  const sources = { thinkcontest: { ...cached, max_pages: null }, wevity: cached, contestkorea: healthy };
+
+  async function publish(runId, at, nowSources, expectedBlocked) {
+    const identity = { runId, attempt: 1, trigger: 'schedule', job };
+    const metrics = { outcome: 'success', raw_count: 240, unique_count: 210, sources: nowSources };
+    await recordStaging(db, identity, { phase: 'start', mode: 'publish' }, at);
+    const reviewed = await recordStaging(db, identity, { phase: 'review', ...metrics }, at + 1);
+    assert.deepEqual(reviewed.blocked_sources, expectedBlocked);
+    assert.deepEqual(await recordStaging(db, identity, { phase: 'review', ...metrics }, at + 2), reviewed);
+    await assert.rejects(recordStaging(db, identity, { phase: 'complete', ...metrics, unique_count: 209 }, at + 3),
+      (error) => error.status === 409);
+    await recordStaging(db, identity, { phase: 'complete', ...metrics }, at + 4);
+  }
+
+  await publish('701', time(), sources, ['thinkcontest', 'wevity']);
+  await publish('702', time() + dayMs, { ...sources, wevity: healthy }, ['thinkcontest']);
+  const { incidents } = await stagingStatus(db);
+  const wevity = incidents.find((item) => item.source_key === 'wevity');
+  const thinkcontest = incidents.find((item) => item.source_key === 'thinkcontest');
+  assert.equal(incidents.length, 2);
+  assert.notEqual(wevity.resolved_at, null);
+  assert.equal(thinkcontest.resolved_at, null);
+  const wevityHistory = await stagingTimeline(db, wevity.id);
+  const thinkcontestHistory = await stagingTimeline(db, thinkcontest.id);
+  assert.deepEqual(wevityHistory.attempts.map((run) => run.status), ['succeeded', 'failed']);
+  assert.deepEqual(thinkcontestHistory.attempts.map((run) => run.status), ['failed', 'failed']);
+  assert.deepEqual(recentAlerts([], incidents).map((item) => item.source_key).sort(), ['thinkcontest', 'wevity', 'wevity']);
+});
+
+test('authenticates the independent timer without letting it masquerade as GitHub Actions', async (context) => {
+  const { db } = await testMonitor(context);
+  const token = 'a'.repeat(64);
+  const hash = createHash('sha256').update(token).digest('hex');
+  const route = 'https://batchwatch.example/api/monitor/timer';
+  const env = { DB: db, BATCHWATCH_TIMER_TOKEN_SHA256: hash };
+  const call = (value) => httpWorker.fetch(new Request(route, {
+    method: 'POST', headers: value ? { Authorization: 'Bearer ' + value } : {},
+  }), env);
+  assert.equal((await call()).status, 401);
+  assert.equal((await call('b'.repeat(64))).status, 403);
+  assert.equal(await db.prepare('SELECT * FROM monitor_timer_heartbeat').first(), null);
+  const result = await call(token);
+  assert.equal(result.status, 200);
+  const data = await result.json();
+  assert.equal(data.heartbeat.source, 'timer');
+  assert.equal(data.heartbeat.status, 'healthy');
+  assert.ok(data.checks.timer.checked_at);
+  assert.equal(data.checks.schedule, undefined);
 });
 
 test('opens a public report recovery timeline for older decimal slot IDs only within operations', async (context) => {

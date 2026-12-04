@@ -24,6 +24,7 @@ const incidentNames = {
   source_unavailable: '출처 수집 실패',
   yield_drop: '출처 수집량 급감',
   publication: '공개 데이터 갱신 실패',
+  review_unavailable: '공개 전 검증 실패',
 };
 const runStatus = {
   running: ['실행 중', 'warning'],
@@ -39,7 +40,7 @@ const jobNames = { 'contestly-production': 'Contestly 운영 수집', contestly:
 const sourceNames = { thinkcontest: '씽굿', wevity: '위비티', contestkorea: '콘테스트코리아' };
 const sourceStates = { success: '새 데이터 수집', cached: '기존 캐시 사용', unavailable: '수집 및 캐시 없음' };
 const slotStates = { on_time: ['정시 완료', 'good'], late: ['지연 완료', 'warning'], pending: ['판정 대기', 'neutral'], failed: ['실패', 'bad'], missed: ['시작 누락', 'bad'] };
-const schedulerNames = { schedule: 'GitHub 정기 예약', fallback: '보조 예약', local: '로컬 예약' };
+const schedulerNames = { schedule: 'GitHub 정기 예약', timer: '5분 타이머', fallback: '보조 예약', local: '로컬 예약' };
 const state = { stagingFilter: 'all', reportKey: '', dashboard: null, key: '', busy: false, sequence: 0, filter: 'all', toastTimer: null, polling: false, serverOffset: 0, seenAlerts: new Set(), alertsLoaded: false };
 
 function escape(value) {
@@ -106,12 +107,13 @@ function renderMetrics(data) {
   const next = operations.next_due_at;
   $('next-time').textContent = next ? timeFormat.format(next) : '–';
   $('next-day').textContent = next ? dayFormat.format(next) + ' · 15분 간격 · KST' : '예약 감시 준비 중';
-  const source = { 'github-actions': 'GitHub Actions', fallback: '보조 예약', local: '로컬 서버' }[operations.source];
+  const source = { 'github-actions': 'GitHub Actions', timer: '5분 타이머', fallback: '보조 예약', local: '로컬 서버' }[operations.source];
   $('operations-check').textContent = operations.checked_at
     ? source + ' · 최근 점검 ' + dateTime(operations.checked_at) + ' KST'
     : '아직 확인 기록이 없습니다.';
   $('operations-origins').innerHTML = [
     ['GitHub 정기 예약', operations.checks.schedule],
+    ['5분 타이머', operations.checks.timer],
     ['보조 예약', operations.checks.fallback],
     ['수동 점검', operations.checks.workflow_dispatch],
     ['CI 후 자동 점검', operations.checks.workflow_run],
@@ -209,11 +211,17 @@ function renderRuns(data) {
 function renderStaging(data) {
   const { runs, incidents, snapshots } = data.staging;
   $('staging-summary').innerHTML = Object.entries(jobNames).map(([key, title]) => {
-    const current = incidents.find((item) => item.job === key && item.resolved_at == null);
+    const open = incidents.filter((item) => item.job === key && item.resolved_at == null).length;
     const snapshot = snapshots[key];
     const latest = snapshot ? '최근 정상 ' + dateTime(snapshot.finished_at) + ' KST' : '검증을 통과한 실행 대기';
-    return '<div><strong>' + escape(title) + '</strong><p>' + escape(latest + (current ? ' · 미해결 장애 1건' : '')) + '</p></div>';
+    return '<div><strong>' + escape(title) + '</strong><p>' + escape(latest + (open ? ' · 미해결 장애 ' + count(open) : '')) + '</p></div>';
   }).join('');
+  const productionSources = incidents.filter((item) => item.source_key && item.resolved_at == null);
+  $('source-incidents').innerHTML = ['all', 'contestly-production'].includes(state.stagingFilter) && productionSources.length
+    ? '<ul class="alert-list">' + productionSources.map((item) => '<li><div>' +
+      pill('미해결', 'bad') + '<span>' + escape(sourceNames[item.source_key] + ' · ' + incidentNames[item.failure_kind]) +
+      '</span><time datetime="' + new Date(item.opened_at).toISOString() + '">' + escape(dateTime(item.opened_at)) +
+      '</time></div>' + timelineButton(item.id, 'staging') + '</li>').join('') + '</ul>' : '';
   const filtered = runs.filter((run) => state.stagingFilter === 'all' || state.stagingFilter === run.job);
   if (!filtered.length) {
     $('staging-list').innerHTML = '<p class="empty">선택한 작업의 실행 기록이 없습니다.</p>';
@@ -244,7 +252,7 @@ function renderStaging(data) {
 function alertMessage(item) {
   const source = item.source === 'staging' ? jobNames[item.job] : '내 시연';
   const transition = item.state === 'resolved' ? '복구 검증 완료' : '장애 감지';
-  return source + ' · ' + transition + ' · ' + incidentNames[item.kind];
+  return [source, sourceNames[item.source_key], transition, incidentNames[item.kind]].filter(Boolean).join(' · ');
 }
 
 function renderAlerts(data) {
@@ -265,6 +273,7 @@ function renderReport(data) {
   const rows = data.jobs.map((job) => {
     const ratio = job.evaluated ? Math.round(1000 * job.on_time / job.evaluated) / 10 + '%' : '표본 없음';
     const basis = job.evaluated ? ratio + ' (' + job.on_time + '/' + job.evaluated + ')' : ratio;
+    if (job.key === 'operations') $('operations-slo').textContent = '최근 7일 배치 정시 완료율 · ' + basis;
     const recovery = job.recovery_count ? spanDuration(job.median_recovery_ms) + ' · ' + count(job.recovery_count) : '–';
     const countBreakdown = '지연 ' + count(job.late) + ' · 실패 ' + count(job.failed) + ' · 누락 ' + count(job.missed);
     return '<tr><td class="row-name">' + escape(job.title) + '</td><td>' + escape(basis) +
@@ -290,7 +299,8 @@ function renderSlot(slot) {
 }
 
 function renderRecovery(incident, scope) {
-  return '<li><strong>' + escape(incidentNames[incident.kind] ?? incident.kind) + '</strong><span>' +
+  const title = [sourceNames[incident.source_key], incidentNames[incident.kind] ?? incident.kind].filter(Boolean).join(' · ');
+  return '<li><strong>' + escape(title) + '</strong><span>' +
     escape('해결 ' + exactTime(incident.resolved_at) + ' · ' + spanDuration(incident.resolved_at - incident.opened_at)) +
     '</span>' + timelineButton(incident.id, scope) + '</li>';
 }
@@ -335,9 +345,10 @@ function sourceMetrics(evidence) {
     const comparison = metric.below_count != null ? '기준 ' + count(metric.baseline_count) + ' · ' + count(metric.below_count) + ' 미만이면 급감' :
       metric.status !== 'success' ? '실제 수집량 집계 대기' :
       metric.sample_count < 3 ? '기준 수집 중 (' + metric.sample_count + '/3회)' : '기준 수집량 10건 미만';
+    const held = evidence.reviewed && evidence.blocked_sources.includes(key) ? ' · 공개 보류 판정' : '';
     return '<li><strong>' + escape(sourceNames[key]) + '</strong>' +
       pill(metric.anomaly ? '수집량 급감' : sourceStates[metric.status], metric.anomaly || metric.status !== 'success' ? 'bad' : 'good') +
-      '<p>' + escape('이번 수집 ' + count(metric.fetched_count) + ' · 보관 ' + count(metric.count) + ' · ' + comparison) + '</p></li>';
+      '<p>' + escape('이번 수집 ' + count(metric.fetched_count) + ' · 후보 보관 ' + count(metric.count) + ' · ' + comparison + held) + '</p></li>';
   }).join('');
 }
 
@@ -455,7 +466,7 @@ async function showTimeline(id, source) {
   const detectedIn = info.opened_at - (info.expected_at ?? info.first_started_at ?? info.opened_at);
   $('dialog-title').textContent = '장애 시간 이력';
   const context = source === 'staging' ? jobNames[info.job] : source === 'operations' ? '공용 예약' : '내 시연';
-  $('dialog-summary').textContent = incidentNames[info.kind] + ' · ' + context + ' · KST';
+  $('dialog-summary').textContent = [incidentNames[info.kind], context, sourceNames[info.source_key], 'KST'].filter(Boolean).join(' · ');
   const timeline = [
     ['예정', info.expected_at == null ? '수동 실행' : exactTime(info.expected_at)],
     ['최초 시작', exactTime(info.first_started_at)],

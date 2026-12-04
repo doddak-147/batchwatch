@@ -5,7 +5,7 @@ import healthy from '../fixtures/contestly.html';
 import layout from '../fixtures/contestly-layout.html';
 import { createMonitor, operationsScope, UserError } from './monitor.mjs';
 import { activeSession, cookieScope, issueSession, purgeExpiredSessions, sessionCookie } from './sessions.mjs';
-import { defaultRepository, verifyScheduler } from './scheduler-auth.mjs';
+import { defaultRepository, verifyScheduler, verifyTimer } from './scheduler-auth.mjs';
 import { closeInterruptedStaging, recordStaging, stagingStatus } from './staging.mjs';
 import { stagingEventJobs, stagingJobs } from './job-policies.mjs';
 import { readReportDetails, readSevenDayReport } from './operating-report.mjs';
@@ -19,6 +19,7 @@ const assetMap = new Map([
 ]);
 export const heartbeatTimeoutMs = 30 * 60_000;
 const fallbackHeartbeatTimeoutMs = 75 * 60_000;
+const timerHeartbeatTimeoutMs = 12 * 60_000;
 const noStore = {
   'Content-Security-Policy': "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'",
   'X-Content-Type-Options': 'nosniff',
@@ -45,20 +46,22 @@ export function evaluateHeartbeat(checkedAt, at = Date.now(), enabledAt = null, 
   };
 }
 
-function schedulerHealth(heartbeat, primary, fallback, enabledAt, at = Date.now()) {
+function schedulerHealth(heartbeat, primary, fallback, timer, enabledAt, at = Date.now()) {
   if (heartbeat?.source === 'local') {
     return { ...evaluateHeartbeat(heartbeat.checked_at, at, enabledAt), source: 'local' };
   }
+  const external = evaluateHeartbeat(timer?.checked_at ?? null, at, enabledAt, timerHeartbeatTimeoutMs);
+  if (external.status === 'healthy') return { ...external, source: 'timer' };
   const github = evaluateHeartbeat(primary?.checked_at ?? null, at, enabledAt);
   const backup = evaluateHeartbeat(fallback?.checked_at ?? null, at, enabledAt, fallbackHeartbeatTimeoutMs);
   if (github.status !== 'healthy' && fallback && (backup.status === 'healthy' || primary == null)) {
     return { ...backup, source: 'fallback' };
   }
-  return { ...github, source: primary ? 'github-actions' : null };
+  return primary || !timer ? { ...github, source: primary ? 'github-actions' : null } : { ...external, source: 'timer' };
 }
 
 export async function operationStatus(db) {
-  const [settings, heartbeat, missed, successful, latest, checks, baseline, fallback] = await Promise.all([
+  const [settings, heartbeat, missed, successful, latest, checks, baseline, fallback, timer] = await Promise.all([
     db.prepare('SELECT next_due_at FROM monitor_settings WHERE scope=?').bind(operationsScope).first(),
     db.prepare('SELECT checked_at, source FROM monitor_heartbeat WHERE id=1').first(),
     db.prepare("SELECT COUNT(*) AS total FROM incidents WHERE scope=? AND kind='missing'").bind(operationsScope).first(),
@@ -67,12 +70,14 @@ export async function operationStatus(db) {
     db.prepare('SELECT trigger, checked_at, run_id FROM monitor_check_origins').all(),
     db.prepare('SELECT started_at FROM monitor_report_settings WHERE id=1').first(),
     db.prepare('SELECT checked_at FROM monitor_fallback_heartbeat WHERE id=1').first(),
+    db.prepare('SELECT checked_at FROM monitor_timer_heartbeat WHERE id=1').first(),
   ]);
   const origins = Object.fromEntries(checks.results.map(({ trigger, ...check }) => [trigger, check]));
   if (fallback) origins.fallback = fallback;
+  if (timer) origins.timer = timer;
   return {
     next_due_at: settings?.next_due_at ?? null, checked_at: heartbeat?.checked_at ?? null,
-    source: heartbeat?.source ?? null, heartbeat: schedulerHealth(heartbeat, origins.schedule, fallback, baseline?.started_at ?? null),
+    source: heartbeat?.source ?? null, heartbeat: schedulerHealth(heartbeat, origins.schedule, fallback, timer, baseline?.started_at ?? null),
     missed_slots: missed.total, successful_slots: successful.total,
     latest_success_at: latest.finished_at,
     checks: origins,
@@ -88,9 +93,10 @@ export async function runOperationsTick(db, source, now = Date.now, origin = nul
     'INSERT INTO monitor_heartbeat (id, checked_at, source) VALUES (1, ?, ?) ' +
     'ON CONFLICT(id) DO UPDATE SET checked_at=excluded.checked_at, source=excluded.source WHERE excluded.checked_at>=checked_at',
   ).bind(checkedAt, source)];
-  if (origin?.trigger === 'fallback') {
+  if (['fallback', 'timer'].includes(origin?.trigger)) {
+    const table = origin.trigger === 'timer' ? 'monitor_timer_heartbeat' : 'monitor_fallback_heartbeat';
     updates.push(db.prepare(
-      'INSERT INTO monitor_fallback_heartbeat (id, checked_at) VALUES (1, ?) ' +
+      'INSERT INTO ' + table + ' (id, checked_at) VALUES (1, ?) ' +
       'ON CONFLICT(id) DO UPDATE SET checked_at=excluded.checked_at WHERE excluded.checked_at>=checked_at',
     ).bind(checkedAt));
   } else if (origin) {
@@ -161,13 +167,14 @@ export default {
       }
       if (request.method === 'GET' && pathname === '/api/monitor/health') {
         if (!db) return json(evaluateHeartbeat(null), 503);
-        const [heartbeat, scheduled, baseline, fallback] = await Promise.all([
+        const [heartbeat, scheduled, baseline, fallback, timer] = await Promise.all([
           db.prepare('SELECT checked_at, source FROM monitor_heartbeat WHERE id=1').first(),
           db.prepare("SELECT checked_at FROM monitor_check_origins WHERE trigger='schedule'").first(),
           db.prepare('SELECT started_at FROM monitor_report_settings WHERE id=1').first(),
           db.prepare('SELECT checked_at FROM monitor_fallback_heartbeat WHERE id=1').first(),
+          db.prepare('SELECT checked_at FROM monitor_timer_heartbeat WHERE id=1').first(),
         ]);
-        const status = schedulerHealth(heartbeat, scheduled, fallback, baseline?.started_at ?? null);
+        const status = schedulerHealth(heartbeat, scheduled, fallback, timer, baseline?.started_at ?? null);
         return json(status, status.status === 'healthy' ? 200 : 503);
       }
       if (request.method === 'GET' && pathname === '/api/operations') {
@@ -199,6 +206,10 @@ export default {
         const runId = String(claims.run_id ?? '');
         if (!/^\d{1,21}$/.test(runId)) throw new UserError(403, '점검 실행 ID가 올바르지 않습니다.');
         return json(await runOperationsTick(db, 'github-actions', Date.now, { trigger: claims.event_name, runId }));
+      }
+      if (request.method === 'POST' && pathname === '/api/monitor/timer') {
+        await verifyTimer(request.headers.get('Authorization'), env.BATCHWATCH_TIMER_TOKEN_SHA256);
+        return json(await runOperationsTick(db, 'timer', Date.now, { trigger: 'timer' }));
       }
 
       const current = cookieScope(request);

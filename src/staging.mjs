@@ -1,7 +1,7 @@
 import { minimumRecords } from './collector.mjs';
 import { UserError } from './monitor.mjs';
 import { minuteMs, stagingJobs, stagingRunUrl } from './job-policies.mjs';
-import { productionMetrics, productionOutcome, sameProductionEvent, validCount } from './production-metrics.mjs';
+import { productionMetrics, productionOutcome, reviewProduction, sameProductionEvent, sameReviewedInputs, validCount } from './production-metrics.mjs';
 
 const completionTimeoutMs = 5 * minuteMs;
 const productionTimeoutMs = 35 * minuteMs;
@@ -13,7 +13,7 @@ function scheduledSlot(startedAt, { interval, offset }) {
 }
 
 function summary(run) {
-  const { evidence_json, ...fields } = run;
+  const { evidence_json, review_json, ...fields } = run;
   return {
     ...fields,
     evidence: evidence_json ? JSON.parse(evidence_json) : null,
@@ -21,7 +21,21 @@ function summary(run) {
   };
 }
 
-async function finishStaging(db, id, at, outcome, trackIncident) {
+function incidentDecisions(run, outcome) {
+  if (run.job !== productionJob || !outcome.evidence) return [{ source: null, kind: outcome.kind, canResolveDrop: true }];
+  const { sources } = JSON.parse(outcome.evidence);
+  return [
+    { source: null, kind: ['source_unavailable', 'yield_drop'].includes(outcome.kind) ? null : outcome.kind, canResolveDrop: true },
+    ...Object.entries(sources).map(([source, metric]) => ({
+      source,
+      kind: metric.status !== 'success' ? 'source_unavailable' : metric.anomaly ? 'yield_drop' : null,
+      canResolveDrop: metric.below_count !== null,
+    })),
+  ];
+}
+
+async function finishStaging(db, run, at, outcome) {
+  const { id, job, run_mode } = run;
   const status = outcome.kind ? 'failed' : 'succeeded';
   const latest =
     "FROM staging_runs r WHERE r.id=? AND r.finished_at=? AND r.status=? AND NOT EXISTS (" +
@@ -32,27 +46,33 @@ async function finishStaging(db, id, at, outcome, trackIncident) {
     "WHERE id=? AND status='running'",
   ).bind(at, status, outcome.raw, outcome.unique, outcome.duplicates, outcome.kind, outcome.evidence ?? null, id)];
 
-  if (!trackIncident) {
+  if (run_mode === 'verify') {
     await statements[0].run();
     return;
   }
-  if (outcome.kind) {
-    statements.push(
-      db.prepare(
-        'INSERT OR IGNORE INTO staging_incidents (id, root_run_id, latest_run_id, failure_kind, expected_at, opened_at, job) ' +
-        "SELECT 'staging-'||r.id, r.id, r.id, r.failure_kind, r.expected_at, r.finished_at, r.job " + latest,
-      ).bind(id, at, status),
-      db.prepare('UPDATE staging_incidents SET latest_run_id=? WHERE resolved_at IS NULL AND job=(SELECT job FROM staging_runs WHERE id=?) AND EXISTS (SELECT 1 ' + latest + ')')
-        .bind(id, id, id, at, status),
-    );
-  } else {
-    statements.push(
-      db.prepare('UPDATE staging_incidents SET latest_run_id=?, resolved_at=? WHERE resolved_at IS NULL AND job=(SELECT job FROM staging_runs WHERE id=?) AND EXISTS (SELECT 1 ' + latest + ')')
-        .bind(id, at, id, id, at, status),
-    );
+  for (const { source, kind, canResolveDrop } of incidentDecisions(run, outcome)) {
+    if (kind) {
+      const incidentId = 'staging-' + id + (source ? '-' + source : '');
+      statements.push(
+        db.prepare(
+          'INSERT OR IGNORE INTO staging_incidents (id, root_run_id, latest_run_id, failure_kind, expected_at, opened_at, job, source_key) ' +
+          'SELECT ?, r.id, r.id, ?, r.expected_at, r.finished_at, r.job, ? ' + latest,
+        ).bind(incidentId, kind, source, id, at, status),
+        db.prepare(
+          'UPDATE staging_incidents SET latest_run_id=? WHERE resolved_at IS NULL AND job=? AND source_key IS ? ' +
+          'AND EXISTS (SELECT 1 ' + latest + ')',
+        ).bind(id, job, source, id, at, status),
+      );
+    } else {
+      statements.push(db.prepare(
+        "UPDATE staging_incidents SET latest_run_id=?, resolved_at=? WHERE resolved_at IS NULL AND job=? AND source_key IS ? " +
+        "AND (?=1 OR failure_kind<>'yield_drop') AND EXISTS (SELECT 1 " + latest + ')',
+      ).bind(id, at, job, source, Number(canResolveDrop), id, at, status));
+    }
   }
+  const attempts = job === productionJob ? 'staging_incident_attempts_by_source' : 'staging_incident_attempts';
   statements.push(db.prepare(
-    'INSERT OR IGNORE INTO staging_incident_attempts (incident_id, run_id) ' +
+    'INSERT OR IGNORE INTO ' + attempts + ' (incident_id, run_id) ' +
     'SELECT i.id, r.id FROM staging_incidents i JOIN staging_runs r ON r.id=i.latest_run_id WHERE r.id=?',
   ).bind(id));
   await db.batch(statements);
@@ -63,6 +83,21 @@ export async function recordStaging(db, identity, event, at = Date.now()) {
   const id = (job === 'contestly' ? '' : job + '-') + runId + '-' + attempt;
   const previous = await db.prepare('SELECT * FROM staging_runs WHERE id=?').bind(id).first();
   const production = job === productionJob;
+
+  if (event?.phase === 'review' && production) {
+    if (!previous) throw new UserError(409, '이 실행의 시작 기록을 먼저 보내 주세요.');
+    const input = productionMetrics(event);
+    if (input.outcome !== 'success') throw new UserError(400, '완료된 수집 결과만 사전 검증할 수 있습니다.');
+    if (!previous.review_json && previous.status === 'running') {
+      const assessed = await reviewProduction(db, input, previous);
+      await db.prepare("UPDATE staging_runs SET review_json=? WHERE id=? AND status='running' AND review_json IS NULL")
+        .bind(JSON.stringify(assessed), id).run();
+    }
+    const saved = await db.prepare('SELECT review_json FROM staging_runs WHERE id=?').bind(id).first();
+    const review = saved.review_json ? JSON.parse(saved.review_json) : null;
+    if (!review || !sameReviewedInputs(review, input)) throw new UserError(409, '사전 검증할 수집 지표가 기존 기록과 다릅니다.');
+    return { id, blocked_sources: review.blocked_sources };
+  }
 
   if (event?.phase === 'start') {
     const scenario = production ? 'healthy' : event.scenario;
@@ -109,7 +144,7 @@ export async function recordStaging(db, identity, event, at = Date.now()) {
       result = { kind, raw, unique, duplicates };
     }
     if (previous.status === 'running') {
-      await finishStaging(db, id, at, result, previous.run_mode !== 'verify');
+      await finishStaging(db, previous, at, result);
     }
     const recorded = await db.prepare('SELECT * FROM staging_runs WHERE id=?').bind(id).first();
     const matches = productionInput ? sameProductionEvent(recorded, productionInput) :
@@ -124,11 +159,11 @@ export async function recordStaging(db, identity, event, at = Date.now()) {
 
 export async function closeInterruptedStaging(db, at) {
   const { results } = await db.prepare(
-    "SELECT id, run_mode FROM staging_runs WHERE status='running' AND ((job=? AND started_at<=?) OR (job<>? AND started_at<=?)) " +
+    "SELECT id, job, run_mode FROM staging_runs WHERE status='running' AND ((job=? AND started_at<=?) OR (job<>? AND started_at<=?)) " +
     "ORDER BY started_at LIMIT 20",
   ).bind(productionJob, at - productionTimeoutMs, productionJob, at - completionTimeoutMs).all();
   for (const run of results) {
-    await finishStaging(db, run.id, at, { kind: 'timeout', raw: null, unique: null, duplicates: null }, run.run_mode !== 'verify');
+    await finishStaging(db, run, at, { kind: 'timeout', raw: null, unique: null, duplicates: null });
   }
 }
 
@@ -137,7 +172,8 @@ export async function stagingStatus(db) {
     db.prepare('SELECT * FROM staging_runs ORDER BY started_at DESC, rowid DESC LIMIT 16').all(),
     db.prepare(
       'SELECT i.*, root.started_at AS first_started_at, latest.run_id, latest.attempt FROM staging_incidents i ' +
-      'JOIN staging_runs root ON root.id=i.root_run_id JOIN staging_runs latest ON latest.id=i.latest_run_id ORDER BY i.opened_at DESC LIMIT 16',
+      'JOIN staging_runs root ON root.id=i.root_run_id JOIN staging_runs latest ON latest.id=i.latest_run_id ' +
+      'ORDER BY i.resolved_at IS NULL DESC, i.opened_at DESC LIMIT 16',
     ).all(),
     ...Object.keys(stagingJobs).map((job) => db.prepare(
       "SELECT * FROM staging_runs WHERE job=? AND status='succeeded' AND run_mode IS NOT 'verify' ORDER BY started_at DESC, rowid DESC LIMIT 1",

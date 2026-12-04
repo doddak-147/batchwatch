@@ -67,6 +67,7 @@
             <span id="heartbeat-state" class="status-pill neutral">확인 중</span>
             <span id="operations-check">점검 기록 확인 중</span>
             <span id="operations-origins" class="operations-origins"></span>
+            <span id="operations-slo">최근 7일 정시 완료율 확인 중</span>
           </section>
           <div class="two-columns">
             <section class="card simulation-card" aria-labelledby="simulation-title">
@@ -134,6 +135,7 @@
             </label>
           </div>
           <div class="staging-summaries" id="staging-summary">연동 작업 결과를 확인 중입니다.</div>
+          <div id="source-incidents" aria-live="polite"></div>
           <div id="staging-list"></div>
         </section>
 

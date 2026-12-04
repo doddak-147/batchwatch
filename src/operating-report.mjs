@@ -62,8 +62,8 @@ async function reportJobs(db, until) {
       "LEFT JOIN runs root ON root.id=i.origin_run_id OR (i.origin_run_id IS NULL AND root.slot_id=i.slot_id) " +
       "JOIN schedule_slots s ON s.id=COALESCE(r.slot_id,root.slot_id) " +
       "WHERE r.scope=? AND s.kind='timer' AND (" +
-      "(r.trigger='scheduled' AND r.monitor_trigger IN ('schedule','fallback','local')) OR " +
-      "(r.auto_retry_number IS NOT NULL AND root.trigger='scheduled' AND root.monitor_trigger IN ('schedule','fallback','local'))) " +
+      "(r.trigger='scheduled' AND r.monitor_trigger IN ('schedule','timer','fallback','local')) OR " +
+      "(r.auto_retry_number IS NOT NULL AND root.trigger='scheduled' AND root.monitor_trigger IN ('schedule','timer','fallback','local'))) " +
       "AND s.scheduled_at BETWEEN ? AND ? ORDER BY r.started_at, r.id",
     ).bind(operationsScope, since, until).all(),
     db.prepare(
@@ -76,7 +76,7 @@ async function reportJobs(db, until) {
       "WHERE trigger='schedule' AND expected_at BETWEEN ? AND ? ORDER BY started_at, id",
     ).bind(since, until).all(),
     db.prepare(
-      'SELECT job, id, failure_kind AS kind, expected_at, opened_at, resolved_at FROM staging_incidents ' +
+      'SELECT job, id, source_key, failure_kind AS kind, expected_at, opened_at, resolved_at FROM staging_incidents ' +
       'WHERE expected_at IS NOT NULL AND resolved_at BETWEEN ? AND ? ORDER BY resolved_at DESC, id',
     ).bind(since, until).all(),
     db.prepare('SELECT job, MIN(COALESCE(expected_at, started_at)) AS began FROM staging_runs GROUP BY job').all(),
