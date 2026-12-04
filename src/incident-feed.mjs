@@ -19,7 +19,8 @@ export function recentAlerts(demoIncidents, stagingIncidents) {
 export async function incidentTimeline(db, scope, id) {
   const incident = await db.prepare(
     'SELECT i.kind, i.opened_at, i.resolved_at, i.retry_due_at, i.retry_reason, i.retry_attempts, ' +
-    'r.started_at AS first_started_at, s.scheduled_at AS expected_at ' +
+    'COALESCE(r.started_at,(SELECT MIN(a.started_at) FROM runs a WHERE a.incident_id=i.id AND a.scope=i.scope)) AS first_started_at, ' +
+    's.scheduled_at AS expected_at ' +
     'FROM incidents i LEFT JOIN runs r ON r.id=i.origin_run_id LEFT JOIN schedule_slots s ON s.id=COALESCE(i.slot_id,r.slot_id) ' +
     'WHERE i.scope=? AND i.id=?',
   ).bind(scope, id).first();

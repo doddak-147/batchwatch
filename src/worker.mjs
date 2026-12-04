@@ -220,7 +220,7 @@ export default {
           }
           return json(await readReportDetails(db, reportJob[1], { until, category, page }));
         }
-        const operationsCase = pathname.match(/^\/api\/operations\/incidents\/([a-z0-9-]+)\/timeline$/i);
+        const operationsCase = pathname.match(/^\/api\/operations\/incidents\/([a-z0-9.-]+)\/timeline$/i);
         if (operationsCase) return json(await incidentTimeline(db, operationsScope, operationsCase[1]));
         const operationsRun = pathname.match(/^\/api\/operations\/runs\/([a-z0-9-]+)$/i);
         if (operationsRun) return json(await monitorFor(db, Date.now, operationsScope).runDetails(operationsRun[1]));

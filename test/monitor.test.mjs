@@ -613,3 +613,22 @@ test('returns evidence for a cached source without treating cached counts as new
   assert.equal(result.evidence.sources.wevity.fetched_count, null);
   assert.equal(result.evidence.sources.wevity.count, 120);
 });
+
+test('opens a public report recovery timeline for older decimal slot IDs only within operations', async (context) => {
+  const { db, time } = await testMonitor(context);
+  const slot = 'timer-' + time() + '.0';
+  const id = 'miss-' + slot;
+  await db.prepare("INSERT INTO schedule_slots (id, scheduled_at, deadline_at, kind) VALUES (?, ?, ?, 'timer')")
+    .bind(slot, time(), time() + 100).run();
+  await db.prepare(
+    "INSERT INTO incidents (id,slot_id,kind,state,opened_at,detected_after_ms,resolved_at) VALUES (?,?,'missing','resolved',?,0,?)",
+  ).bind(id, slot, time() + 100, time() + 200).run();
+  const visitor = browserRequest(db);
+  const result = await visitor.request('/api/operations/incidents/' + id + '/timeline');
+  assert.equal(result.status, 200);
+  assert.equal((await result.json()).kind, 'missing');
+  await visitor.post('/api/demo/session');
+  await visitor.post('/api/demo', { mode: 'layout' });
+  const demo = (await visitor.dashboard()).incidents[0].id;
+  assert.equal((await visitor.request('/api/operations/incidents/' + demo + '/timeline')).status, 404);
+});
